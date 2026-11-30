@@ -94,9 +94,11 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libdbus-1-dev
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # rust-toolchain.toml pins the toolchain cargo runs, and it only comes with the host's
+      # standard library, so the target has to be added to it.
+      - name: rust toolchain
+        shell: bash
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
@@ -186,7 +188,7 @@ jobs:
           $env:SONORA_VERSION = $number
           $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/sonora.exe").Path
           $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "scripts/windows/sonora.iss"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/sonora.iss"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -247,6 +249,7 @@ jobs:
 
           cp \
             assets/macos/sonora.icns \
+            assets/macos/Assets.car \
             Sonora.app/Contents/Resources/
 
           cp \
@@ -254,7 +257,7 @@ jobs:
             Sonora.app/Contents/Resources/LICENSE
 
           cp \
-            THIRD-PARTY.md \
+            docs/THIRD-PARTY.md \
             Sonora.app/Contents/Resources/
 
           cp \
@@ -438,7 +441,7 @@ jobs:
 
           mkdir -p AppDir/usr/share/doc/sonora/icons
           cp COPYING AppDir/usr/share/doc/sonora/LICENSE
-          cp THIRD-PARTY.md AppDir/usr/share/doc/sonora/
+          cp docs/THIRD-PARTY.md AppDir/usr/share/doc/sonora/
           cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/sonora/LICENSE.Inter
           cp assets/icons/LICENSE AppDir/usr/share/doc/sonora/icons/LICENSE
           for licence in assets/icons/*/LICENSE; do
@@ -540,13 +543,13 @@ jobs:
 
       - name: Generate Cargo Sources
         run: |
-          chmod +x ./flatpak/generate-sources.sh
-          ./flatpak/generate-sources.sh
+          chmod +x ./packaging/flatpak/generate-sources.sh
+          ./packaging/flatpak/generate-sources.sh
 
       - name: Build Flatpak Bundle
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
-          manifest-path: flatpak/flatpak-builder.yaml
+          manifest-path: packaging/flatpak/flatpak-builder.yaml
           bundle: sonora-${{ steps.meta.outputs.version }}-${{ matrix.variant.arch }}.flatpak
           arch: ${{ matrix.variant.arch }}
           upload-artifact: true
@@ -632,13 +635,13 @@ jobs:
             --gpg-homedir="$GNUPGHOME" \
             site/repo
           rm -rf site/repo/tmp
-          cp -R flatpak/pages/. site/
+          cp -R packaging/flatpak/pages/. site/
 
       - name: export the bundles
         if: env.SIGNED == 'true'
         env:
           VERSION: ${{ github.ref_name }}
-        run: ./flatpak/export-bundles.sh site/repo "$VERSION" dist
+        run: ./packaging/flatpak/export-bundles.sh site/repo "$VERSION" dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -684,7 +687,7 @@ jobs:
           set -euo pipefail
           mkdir -p licenses
           cp COPYING licenses/LICENSE
-          cp THIRD-PARTY.md licenses/THIRD-PARTY.md
+          cp docs/THIRD-PARTY.md licenses/THIRD-PARTY.md
           cp assets/fonts/LICENSE.txt licenses/LICENSE.Inter
           mkdir -p licenses/icons
           cp assets/icons/LICENSE licenses/icons/LICENSE

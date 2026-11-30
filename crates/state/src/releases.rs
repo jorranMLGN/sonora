@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Entity, Task};
-use music::{Album, ArtistRef, MusicApi, ReleaseType, Shape, Track};
+use music::{Album, ArtistRef, MusicApi, ReleaseDate, ReleaseType, Shape, Track};
 
 use crate::{History, Io, Library, LibraryPart, Session, SessionEvent, Shelf, join};
 
@@ -382,7 +382,7 @@ pub(crate) fn merged(
         if !listed(album.release_type) {
             continue;
         }
-        let Some(day) = day_of(&album.release_date) else {
+        let Some(day) = released_on(album.release_date) else {
             continue;
         };
         if day > today || today - day > WINDOW {
@@ -426,11 +426,22 @@ pub(crate) fn day_of(date: &str) -> Option<i64> {
     Some(era * 146_097 + of_cycle - 719_468)
 }
 
+/// Days since 1970-01-01 for a release date that names its day. A year or a year and month
+/// alone is not a day, so it answers none.
+pub(crate) fn released_on(date: Option<ReleaseDate>) -> Option<i64> {
+    match date? {
+        ReleaseDate::YearMonthDay { year, month, day } => {
+            day_of(&format!("{year:04}-{month:02}-{day:02}"))
+        }
+        ReleaseDate::Year(_) | ReleaseDate::YearMonth { .. } => None,
+    }
+}
+
 /// Whether `album` names only its year, a year that could still hold a day within `WINDOW` of
 /// `today`, so the provider is worth asking for the whole date. A kind the page leaves out is
 /// never worth it.
 pub(crate) fn wants_day(album: &Album, today: i64) -> bool {
-    if !listed(album.release_type) || album.year <= 0 || day_of(&album.release_date).is_some() {
+    if !listed(album.release_type) || album.year <= 0 || released_on(album.release_date).is_some() {
         return false;
     }
     let (Some(first), Some(last)) = (
@@ -463,6 +474,7 @@ async fn releases_of(id: String, client: Arc<dyn MusicApi>, today: i64) -> Optio
     let credit = ArtistRef {
         name: artist.name,
         id: Some(id),
+        channel: false,
     };
     let dated = artist.albums.into_iter().map(|album| {
         let client = client.clone();
@@ -472,7 +484,7 @@ async fn releases_of(id: String, client: Arc<dyn MusicApi>, today: i64) -> Optio
             }
             match client.release_day(&album.id).await {
                 Ok(Some(day)) => Album {
-                    release_date: day,
+                    release_date: ReleaseDate::parse(&day).or(album.release_date),
                     ..album
                 },
                 Ok(None) => album,
@@ -597,6 +609,7 @@ fn credited(album: &Album) -> Vec<ArtistRef> {
         .map(|name| ArtistRef {
             name: name.to_owned(),
             id: None,
+            channel: false,
         })
         .collect()
 }
@@ -662,47 +675,27 @@ mod tests {
             artist_refs: vec![ArtistRef {
                 name: artist.to_owned(),
                 id: None,
+                channel: false,
             }],
-            cover: None,
-            cover_large: None,
             release_type: ReleaseType::Album,
-            year: 0,
-            track_count: 0,
-            release_date: date.to_owned(),
-            label: String::new(),
-            copyrights: Vec::new(),
-            added_at: None,
+            release_date: ReleaseDate::parse(date),
+            ..Default::default()
         }
     }
 
     fn track(id: &str, artists: &[&str]) -> Track {
         Track {
             id: Some(id.to_owned()),
-            name: String::new(),
             playable: true,
-            artists: String::new(),
             artist_refs: artists
                 .iter()
                 .map(|id| ArtistRef {
                     name: id.to_uppercase(),
                     id: Some((*id).to_owned()),
+                    channel: false,
                 })
                 .collect(),
-            album: String::new(),
-            album_id: None,
-            cover: None,
-            duration: std::time::Duration::ZERO,
-            added_at: None,
-            added_by: None,
-            playcount: None,
-            popularity: 0,
-            explicit: false,
-            track_number: 0,
-            disc_number: 0,
-            tags: Vec::new(),
-            languages: Vec::new(),
-            release_date: String::new(),
-            credits: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -883,6 +876,7 @@ mod tests {
         deezer.artist_refs.push(ArtistRef {
             name: "B".to_owned(),
             id: None,
+            channel: false,
         });
         let albums = [deezer, album("spotify:1", "Together", "b", "2026-10-20")];
 

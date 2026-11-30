@@ -12,7 +12,13 @@ use crate::tag;
 /// Two threads carry the traffic across, since both ends are read from outside any runtime.
 /// Dropping the returned handle ends both threads, and with them the hold on `inner`.
 pub(super) fn wrap(slug: &'static str, inner: Arc<Connect>) -> Option<Arc<Connect>> {
-    let (outer, mut requests, events) = Connect::new(inner.device().to_owned());
+    let (mut outer, mut requests, events) = Connect::new(inner.device().to_owned());
+    if !inner.jams() {
+        outer = outer.without_jams();
+    }
+    if inner.queue_jump() {
+        outer = outer.with_queue_jump();
+    }
     let bare = inner.events();
     let spawned = std::thread::Builder::new()
         .name(format!("{slug}-connect-requests"))
@@ -58,6 +64,16 @@ fn untag_request(slug: &str, request: Request) -> Request {
             Request::Publish(Some(Arc::new(map_snapshot(state, &untag))))
         }
         Request::Control(device, command) => Request::Control(device, map_command(command, &untag)),
+        Request::ControlLocal(command) => Request::ControlLocal(map_command(command, &untag)),
+        Request::Jump {
+            device,
+            track,
+            forward,
+        } => Request::Jump {
+            device,
+            track: map_track(track, &untag),
+            forward,
+        },
         other => other,
     }
 }
@@ -66,7 +82,12 @@ fn tag_event(slug: &str, event: Event) -> Event {
     let tagged = |id: &str| tag::tag(slug, id);
     match event {
         Event::Command(command) => Event::Command(map_command(command, &tagged)),
-        Event::Roster(Roster { devices, elsewhere }) => Event::Roster(Roster {
+        Event::Roster(Roster {
+            local,
+            devices,
+            elsewhere,
+        }) => Event::Roster(Roster {
+            local,
             devices,
             elsewhere: elsewhere.map(|mut elsewhere| {
                 elsewhere.state = Arc::new(map_snapshot((*elsewhere.state).clone(), &tagged));
@@ -77,7 +98,10 @@ fn tag_event(slug: &str, event: Event) -> Event {
             track: tagged(&track),
             liked,
         },
-        Event::PlaylistChanged(id) => Event::PlaylistChanged(tagged(&id)),
+        Event::PlaylistChanged { id, revision } => Event::PlaylistChanged {
+            id: tagged(&id),
+            revision,
+        },
         other => other,
     }
 }
@@ -97,8 +121,7 @@ fn map_command(command: Command, map: &dyn Fn(&str) -> String) -> Command {
             state: Arc::new(map_snapshot((*start.state).clone(), map)),
             ..start
         }),
-        Command::SetQueue { previous, upcoming } => Command::SetQueue {
-            previous: map_queued(previous, map),
+        Command::SetQueue { upcoming } => Command::SetQueue {
             upcoming: map_queued(upcoming, map),
         },
         other => other,
@@ -136,6 +159,7 @@ fn map_collection(collection: Collection, map: &dyn Fn(&str) -> String) -> Colle
         Collection::Album(id) => Collection::Album(map(&id)),
         Collection::Playlist(id) => Collection::Playlist(map(&id)),
         Collection::Radio(id) => Collection::Radio(map(&id)),
+        Collection::CollectionRadio(seed, id) => Collection::CollectionRadio(seed, map(&id)),
         Collection::Saved => Collection::Saved,
     }
 }

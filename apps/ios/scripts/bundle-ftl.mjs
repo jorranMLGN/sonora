@@ -1,6 +1,6 @@
-// Copies every assets/i18n/<locale>/main.ftl of the repo into src/generated/ftl.ts, so the app
-// ships the same Fluent sources as the desktop client. Run by the `prebuild:ftl` npm script.
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+// Joins every assets/i18n/<locale>/*.ftl of the repo into one source per locale in
+// src/generated/ftl.ts, so the app ships the same Fluent sources as the desktop client. Run by the `prebuild:ftl` npm script.
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,19 +8,29 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = resolve(here, "..", "..", "..", "assets", "i18n");
 const target = resolve(here, "..", "src", "generated", "ftl.ts");
 
+/** The `.ftl` files of one locale, in a stable order. */
+const files = (locale) =>
+  readdirSync(join(source, locale))
+    .filter((name) => name.endsWith(".ftl"))
+    .sort();
+
 const locales = readdirSync(source, { withFileTypes: true })
-  .filter((entry) => entry.isDirectory() && existsSync(join(source, entry.name, "main.ftl")))
+  .filter((entry) => entry.isDirectory() && files(entry.name).length > 0)
   .map((entry) => entry.name)
   .sort();
 
 if (!locales.includes("en-US")) {
-  console.error("bundle-ftl: assets/i18n/en-US/main.ftl is missing");
+  console.error("bundle-ftl: assets/i18n/en-US has no .ftl files");
   process.exit(1);
 }
 
 const entries = locales.map(
   (locale) =>
-    `  ${JSON.stringify(locale)}: ${JSON.stringify(readFileSync(join(source, locale, "main.ftl"), "utf8"))},`,
+    `  ${JSON.stringify(locale)}: ${JSON.stringify(
+      files(locale)
+        .map((name) => readFileSync(join(source, locale, name), "utf8").replace(/\n*$/, "\n"))
+        .join("\n"),
+    )},`,
 );
 
 mkdirSync(dirname(target), { recursive: true });

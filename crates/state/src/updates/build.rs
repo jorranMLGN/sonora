@@ -10,6 +10,10 @@ use super::Channel;
 pub(super) struct Build {
     pub version: String,
     pub channel: Channel,
+    /// The full hash of the commit a nightly was built from. Stable builds and older metadata
+    /// leave it out.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 impl Build {
@@ -33,14 +37,29 @@ impl Build {
                         Some("nightly") => Channel::Nightly,
                         _ => Channel::Stable,
                     },
+                    commit: None,
                 })
+                .with_compiled_commit()
         })
+    }
+
+    /// Falls back to the commit compiled in through `SONORA_COMMIT` when the metadata names none.
+    fn with_compiled_commit(mut self) -> Self {
+        if self.commit.is_none() {
+            self.commit = option_env!("SONORA_COMMIT")
+                .filter(|commit| !commit.is_empty())
+                .map(str::to_owned);
+        }
+        self
     }
 }
 
-/// Searches beside the executable and under its installation prefix for package metadata.
+/// Searches beside the executable, in a macOS bundle's `Resources` and under the installation
+/// prefix for package metadata. The bundle keeps it out of `Contents/MacOS` because `codesign`
+/// rejects anything there that is not signed code. Symlinks are followed, so the link Homebrew
+/// puts in its `bin` still finds the bundle.
 fn metadata() -> Vec<PathBuf> {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
         return Vec::new();
     };
     let Some(directory) = exe.parent() else {
@@ -48,6 +67,7 @@ fn metadata() -> Vec<PathBuf> {
     };
     let mut paths = vec![directory.join("sonora-build.json")];
     if let Some(prefix) = directory.parent() {
+        paths.push(prefix.join("Resources/sonora-build.json"));
         paths.push(prefix.join("lib/sonora/build.json"));
     }
     paths

@@ -10,7 +10,7 @@ use crate::commands::{
 };
 use crate::item;
 use crate::run::{describe, json as printed};
-use crate::wire::{self, Reply};
+use crate::wire::{self, Reply, Value};
 
 /// The MCP versions this server speaks, newest first. A client asking for another is offered
 /// the newest, as the specification asks.
@@ -112,12 +112,33 @@ fn call(params: &Json, ask: &mut impl FnMut(&Request) -> Asked) -> Result<Json, 
         .get("arguments")
         .and_then(Json::as_object)
         .unwrap_or(&empty);
-    let Some(request) = request(name, arguments) else {
-        return Err(format!("no tool '{name}'"));
+    let answer = match name {
+        "create_playlist" => create_playlist(arguments, ask),
+        _ => {
+            let Some(request) = request(name, arguments) else {
+                return Err(format!("no tool '{name}'"));
+            };
+            request.and_then(|request| {
+                told(ask(&request)).map(|value| match value {
+                    Some(value) => printed(&value),
+                    None => "done".to_owned(),
+                })
+            })
+        }
     };
-    let answer = request.and_then(|request| match ask(&request) {
-        Ok(Reply::Done) => Ok("done".to_owned()),
-        Ok(Reply::Value(value)) => Ok(printed(&value)),
+    let (text, error) = match answer {
+        Ok(text) => (text, false),
+        Err(text) => (text, true),
+    };
+    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": error }))
+}
+
+/// What Sonora answered: the value it reported, nothing for a command it carried out, or why
+/// it did not.
+fn told(asked: Asked) -> Result<Option<Value>, String> {
+    match asked {
+        Ok(Reply::Done) => Ok(None),
+        Ok(Reply::Value(value)) => Ok(Some(value)),
         Ok(Reply::Failed(failure)) => Err(describe(&failure)),
         Err(wire::Error::Io(error)) if absent(&error) => {
             Err("Sonora is not running; start it first".to_owned())
@@ -126,12 +147,7 @@ fn call(params: &Json, ask: &mut impl FnMut(&Request) -> Asked) -> Result<Json, 
             Err("the running Sonora did not answer; it may be older, restart it".to_owned())
         }
         Err(error) => Err(error.to_string()),
-    });
-    let (text, error) = match answer {
-        Ok(text) => (text, false),
-        Err(text) => (text, true),
-    };
-    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": error }))
+    }
 }
 
 /// The request a tool stands for, `None` for a tool that does not exist, or why its arguments
@@ -180,12 +196,11 @@ fn request(name: &str, arguments: &Map<String, Json>) -> Option<Result<Request, 
         "search" => search(arguments),
         "queue" => queue(arguments),
         "providers" => Ok(Request::Provider(ProviderCommand::List)),
-        "playlists" => Ok(Request::Playlist(PlaylistCommand::List)),
+        "playlists" => Ok(Request::Playlists(PlaylistCommand::List)),
         "playlist_tracks" => match text(arguments, "playlist") {
-            Some(id) => Ok(Request::Playlist(PlaylistCommand::Tracks(id.to_owned()))),
+            Some(id) => Ok(Request::Playlists(PlaylistCommand::Tracks(id.to_owned()))),
             None => Err("playlist is the id playlists lists".to_owned()),
         },
-        "create_playlist" => create_playlist(arguments),
         "add_to_playlist" => add_to_playlist(arguments),
         "switch_provider" => match text(arguments, "slug") {
             Some(slug) => Ok(Request::Provider(ProviderCommand::Current(Some(
@@ -224,13 +239,34 @@ fn queue(arguments: &Map<String, Json>) -> Result<Request, String> {
     }
 }
 
-fn create_playlist(arguments: &Map<String, Json>) -> Result<Request, String> {
+/// Makes a playlist and then fills it, as two requests: one to create it, which answers its id,
+/// and one to add the songs. With no provider it lives in Sonora and may hold songs of every
+/// provider. Answers the new playlist's id.
+fn create_playlist(
+    arguments: &Map<String, Json>,
+    ask: &mut impl FnMut(&Request) -> Asked,
+) -> Result<String, String> {
     let name = text(arguments, "name").ok_or("name is what to call the playlist")?;
-    Ok(Request::Playlist(PlaylistCommand::Create {
+    let provider = text(arguments, "provider").map(str::to_owned);
+    let songs = songs(arguments)?;
+    let created = Request::Playlists(PlaylistCommand::Create {
         name: name.to_owned(),
-        provider: text(arguments, "provider").map(str::to_owned),
-        songs: songs(arguments)?,
-    }))
+        tracks: Vec::new(),
+        local: provider.is_none(),
+        provider,
+    });
+    let value = told(ask(&created))?;
+    let Some(Value::Created(id)) = value else {
+        return Err("the running Sonora did not say which playlist it made".to_owned());
+    };
+    if !songs.ids.is_empty() || !songs.items.is_empty() {
+        let add = Request::Playlists(PlaylistCommand::Add {
+            playlist: id.clone(),
+            songs,
+        });
+        told(ask(&add)).map_err(|why| format!("made playlist {id}, but {why}"))?;
+    }
+    Ok(printed(&Value::Created(id)))
 }
 
 fn add_to_playlist(arguments: &Map<String, Json>) -> Result<Request, String> {
@@ -239,7 +275,7 @@ fn add_to_playlist(arguments: &Map<String, Json>) -> Result<Request, String> {
     if songs.ids.is_empty() && songs.items.is_empty() {
         return Err("give ids, items or search".to_owned());
     }
-    Ok(Request::Playlist(PlaylistCommand::Add {
+    Ok(Request::Playlists(PlaylistCommand::Add {
         playlist: playlist.to_owned(),
         songs,
     }))
@@ -254,7 +290,7 @@ fn songs(arguments: &Map<String, Json>) -> Result<Songs, String> {
             .map(|id| {
                 id.as_str()
                     .map(str::to_owned)
-                    .ok_or("ids are strings".to_owned())
+                    .ok_or_else(|| "ids are strings".to_owned())
             })
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("ids is a list of track ids".to_owned()),
@@ -279,7 +315,7 @@ fn items(arguments: &Map<String, Json>) -> Result<Vec<Item>, String> {
             .map(|entry| {
                 entry
                     .as_str()
-                    .ok_or("items are strings".to_owned())
+                    .ok_or_else(|| "items are strings".to_owned())
                     .and_then(queued)
             })
             .collect(),
@@ -686,11 +722,11 @@ mod tests {
     fn search_tells_which_songs_cannot_be_played() {
         let hit = wire::Hit {
             kind: Kind::Song,
+            id: "soundcloud:87254765".to_owned(),
             title: "Use Me Again".to_owned(),
             by: "Tom Trago".to_owned(),
             duration: Some(462),
             link: "https://soundcloud.com/tomtrago/use-me-again".to_owned(),
-            id: Some("soundcloud:87254765".to_owned()),
             playable: Some(false),
         };
         let (answer, _) = call(
@@ -826,7 +862,7 @@ mod tests {
             tool("playlists", json!({})),
             Reply::Value(Value::Playlists(Vec::new())),
         );
-        assert_eq!(sent, [Request::Playlist(PlaylistCommand::List)]);
+        assert_eq!(sent, [Request::Playlists(PlaylistCommand::List)]);
     }
 
     #[test]
@@ -837,7 +873,7 @@ mod tests {
         );
         assert_eq!(
             sent,
-            [Request::Playlist(PlaylistCommand::Tracks(
+            [Request::Playlists(PlaylistCommand::Tracks(
                 "local-playlist:1".to_owned()
             ))]
         );
@@ -854,14 +890,21 @@ mod tests {
         );
         assert_eq!(
             sent,
-            [Request::Playlist(PlaylistCommand::Create {
-                name: "House".to_owned(),
-                provider: None,
-                songs: Songs {
-                    ids: vec!["spotify:a".to_owned(), "soundcloud:b".to_owned()],
-                    items: Vec::new(),
-                },
-            })]
+            [
+                Request::Playlists(PlaylistCommand::Create {
+                    name: "House".to_owned(),
+                    tracks: Vec::new(),
+                    local: true,
+                    provider: None,
+                }),
+                Request::Playlists(PlaylistCommand::Add {
+                    playlist: "local-playlist:9".to_owned(),
+                    songs: Songs {
+                        ids: vec!["spotify:a".to_owned(), "soundcloud:b".to_owned()],
+                        items: Vec::new(),
+                    },
+                }),
+            ]
         );
         assert_eq!(
             answer.unwrap()["result"]["content"][0]["text"],
@@ -876,14 +919,15 @@ mod tests {
                 "create_playlist",
                 json!({"name": "Mine", "provider": "spotify"}),
             ),
-            Reply::Done,
+            Reply::Value(Value::Created("spotify:p1".to_owned())),
         );
         assert_eq!(
             sent,
-            [Request::Playlist(PlaylistCommand::Create {
+            [Request::Playlists(PlaylistCommand::Create {
                 name: "Mine".to_owned(),
+                tracks: Vec::new(),
+                local: false,
                 provider: Some("spotify".to_owned()),
-                songs: Songs::default(),
             })]
         );
     }
@@ -899,7 +943,7 @@ mod tests {
         );
         assert_eq!(
             sent,
-            [Request::Playlist(PlaylistCommand::Add {
+            [Request::Playlists(PlaylistCommand::Add {
                 playlist: "p".to_owned(),
                 songs: Songs {
                     ids: Vec::new(),

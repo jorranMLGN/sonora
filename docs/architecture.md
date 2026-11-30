@@ -91,7 +91,7 @@ sonora → views → state → music
   exactly that.
 - **The CDM is never ours to ship, and it arrives the way Kodi's does.** Google licenses it to
   browser and device vendors and publishes nothing redistributable, so no release artefact,
-  package or Flatpak may carry one and `about.toml` never gains an entry for it.
+  package or Flatpak may carry one and `packaging/about.toml` never gains an entry for it.
   `widevine::find` reads `SONORA_WIDEVINE_CDM` first, so a package with a module of its own can
   say where it is, then a browser's copy, then the newest version in Sonora's own store,
   `$XDG_CACHE_HOME/sonora/widevine/<version>/`. The browser search lists no folder at all: it
@@ -125,7 +125,7 @@ sonora → views → state → music
   second. The only provider with a Canvas is Spotify (`MusicApi::canvas`, extended metadata
   `ExtensionKind::CANVAZ`); `state::Codec` asks for the decoder, `state::Canvas` follows the
   playing track, and `views::shared::canvas::CanvasArt` draws it in fullscreen and above the
-  queue. No release artefact, package or Flatpak carries the binary, and `about.toml` never gains
+  queue. No release artefact, package or Flatpak carries the binary, and `packaging/about.toml` never gains
   an entry for it. `music::video` is the only door `state` and `views` use.
   `video::Movie` is the player for a whole video (YouTube, music videos): it decodes H.264 on a
   thread of its own against a `Clock` the audio position drives, so a seek moves the picture too
@@ -303,7 +303,7 @@ signing and the bundle has no nested code.
 Windows embeds `assets/windows/sonora.ico` through `crates/sonora/build.rs` and `winresource`. It is
 also the one target that compiles SQLite instead of linking the system one: `crates/sonora/Cargo.toml`
 turns on `state/bundled-sqlite` under `cfg(windows)`, because MSVC has no `libsqlite3` to find.
-Each Windows build gets its own Inno Setup installer from `scripts/windows/sonora.iss`, which reads
+Each Windows build gets its own Inno Setup installer from `packaging/windows/sonora.iss`, which reads
 the architecture and the output name from `SONORA_ARCH` and `SONORA_SETUP`: `Sonora-Setup.exe` for
 x64 and `Sonora-Setup-arm64.exe` for ARM. `state::updates` picks the installer for its own
 `target_arch`, so renaming either means changing both.
@@ -502,7 +502,7 @@ is allowed to lag, the way a locale is: `icons::path` looks in the active pack, 
   script mirrors each pack's own left variant through `MIRROR` rather than leaving two Lucide
   glyphs among a pack's. `SLASH` fills a missing `mic-off` the same way: it masks a band out of the
   pack's own `mic-vocal` and strokes the diagonal across the gap. Each pack keeps its licence beside its files, and `flake.nix`, the release workflow and
-  `THIRD-PARTY.md` all ship the whole set.
+  `docs/THIRD-PARTY.md` all ship the whole set.
 - `cargo run -p ui --example icons` opens a gallery: every icon as a row, every pack as a column,
   with borrowed glyphs faded.
 
@@ -1043,8 +1043,8 @@ derives every platform artefact from it — a circle for `assets/linux/` (scalab
 PNG set), an Apple squircle for `assets/macos/sonora.icns`, and a rounded rect for
 `assets/windows/sonora.ico`. Change the master and re-run the script; do not touch the outputs.
 
-**`THIRD-PARTY.md` is generated too.** `scripts/generate-notices.py` drives `cargo about` over
-`about.toml` and writes the file; a new dependency means re-running it, not editing the output. The
+**`docs/THIRD-PARTY.md` is generated too.** `scripts/generate-notices.py` drives `cargo about` over
+`packaging/about.toml` and writes the file; a new dependency means re-running it, not editing the output. The
 binary must ship it alongside `COPYING`, `assets/fonts/LICENSE.txt` and `assets/icons/LICENSE` —
 `flake.nix` and `.github/workflows/release.yml` both do that, and a package that skips it is
 distributing unlicensed code.

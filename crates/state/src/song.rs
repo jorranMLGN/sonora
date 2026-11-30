@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{Context, Entity, Task};
+use gpui::{App, Context, Entity, EventEmitter, Task};
 use music::{AlbumDetail, ArtistProfile, Track};
 use tokio::task::AbortHandle;
 
 use crate::catalog::SongPage;
-use crate::{Io, Session, SessionEvent, join};
+use crate::{Io, LyricsState, Session, SessionEvent, Sonora, join};
+
+/// Signals a change to the song page itself.
+pub struct SongPageChanged;
 
 pub struct SongDetail {
     id: Option<String>,
@@ -17,7 +20,10 @@ pub struct SongDetail {
     io: Io,
     task: Option<Task<()>>,
     request: Option<AbortHandle>,
+    lyrics_task: Option<Task<()>>,
 }
+
+impl EventEmitter<SongPageChanged> for SongDetail {}
 
 impl SongDetail {
     pub fn new(session: Entity<Session>, io: Io, cx: &mut Context<Self>) -> Self {
@@ -32,10 +38,16 @@ impl SongDetail {
             SessionEvent::SignedOut(slug) => {
                 if this.shown(slug).is_some() {
                     this.clear();
-                    cx.notify();
+                    Self::page_changed(cx);
                 }
             }
-            SessionEvent::Reconnected(_) | SessionEvent::LocalChanged => {}
+            SessionEvent::LocalChanged => {
+                if let Some(id) = this.id.clone().filter(|id| music::is_local_id(id)) {
+                    this.clear();
+                    this.open(&id, cx);
+                }
+            }
+            SessionEvent::Reconnected(_) => {}
         })
         .detach();
         Self {
@@ -47,6 +59,7 @@ impl SongDetail {
             io,
             task: None,
             request: None,
+            lyrics_task: None,
         }
     }
 
@@ -79,6 +92,44 @@ impl SongDetail {
         self.error.as_deref()
     }
 
+    pub fn lyrics_loading(&self) -> bool {
+        self.lyrics_task.is_some()
+    }
+
+    /// Finds the open song's lyrics on demand. Leaving or clearing the page cancels the request.
+    pub fn load_lyrics(
+        &mut self,
+        done: impl FnOnce(Result<music::Lyrics, LyricsState>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let sonora = Sonora::global(cx);
+        if self.lyrics_loading() || !sonora.settings.read(cx).lyrics_enabled() {
+            return;
+        }
+        let (Some(id), Some(track)) = (self.id(), self.track()) else {
+            return;
+        };
+        let lookup = sonora.lyrics.read(cx).for_song(id, track, cx);
+        self.lyrics_task = Some(cx.spawn(async move |this, cx| {
+            let result = lookup.await;
+            this.update(cx, |this, cx| {
+                this.lyrics_task = None;
+                if Sonora::global(cx).settings.read(cx).lyrics_enabled() {
+                    done(result, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub fn cancel_lyrics(&mut self, cx: &mut Context<Self>) {
+        if self.lyrics_task.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn open(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.id.as_deref() == Some(id) && (self.loading || self.page.is_some()) {
             return;
@@ -86,12 +137,12 @@ impl SongDetail {
         self.clear();
         self.id = Some(id.to_owned());
         let Some(catalog) = self.session.read(cx).catalog(id) else {
-            cx.notify();
+            Self::page_changed(cx);
             return;
         };
         if let Some(page) = catalog.peek_song(id) {
             self.page = Some(page);
-            cx.notify();
+            Self::page_changed(cx);
             return;
         }
         self.load(id.to_owned(), false, cx);
@@ -112,12 +163,12 @@ impl SongDetail {
     /// asked again.
     fn load(&mut self, id: String, fresh: bool, cx: &mut Context<Self>) {
         let Some(catalog) = self.session.read(cx).catalog(&id) else {
-            cx.notify();
+            Self::page_changed(cx);
             return;
         };
 
         self.loading = true;
-        cx.notify();
+        Self::page_changed(cx);
         let request = self.io.spawn({
             let id = id.clone();
             async move {
@@ -140,20 +191,27 @@ impl SongDetail {
                     Ok(page) => this.page = Some(page),
                     Err(reason) => this.error = Some(reason),
                 }
-                cx.notify();
+                Self::page_changed(cx);
             })
             .ok();
         }));
     }
 
+    /// The open song's id when it belongs to the provider `slug`.
     fn shown(&self, slug: &str) -> Option<String> {
         self.id
             .clone()
             .filter(|id| music::tag::slug_of(id) == Some(slug))
     }
 
+    fn page_changed(cx: &mut Context<Self>) {
+        cx.emit(SongPageChanged);
+        cx.notify();
+    }
+
     fn clear(&mut self) {
         self.task = None;
+        self.lyrics_task = None;
         if let Some(request) = self.request.take() {
             request.abort();
         }

@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use crate::tag;
 use crate::{
-    Album, AlbumDetail, Artist, ArtistCatalogue, ArtistRef, Contributor, Credit, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, Playlist, PlaylistDetail, SavedArtist, Track,
-    UserDetail, UserProfile,
+    Album, AlbumDetail, Artist, ArtistCatalogue, ArtistRef, Contributor, Credit, Found, Genre,
+    GenreDetail, GenreItem, GenreSection, HomeFeed, Playlist, PlaylistDetail, PlaylistPreview,
+    SavedArtist, SearchPart, SmartPlaylist, Track, UserDetail, UserProfile,
 };
 
 pub(crate) fn track(slug: &str, value: &mut Track) {
@@ -72,6 +72,47 @@ pub(crate) fn playlist_detail(slug: &str, value: &mut PlaylistDetail) {
     playlist(slug, &mut value.playlist);
     for entry in &mut value.tracks {
         track(slug, entry);
+    }
+}
+
+pub(crate) fn playlist_preview(slug: &str, value: &mut PlaylistPreview) {
+    playlist(slug, &mut value.playlist);
+    for entry in &mut value.tracks {
+        track(slug, entry);
+    }
+}
+
+/// A smart playlist's owner is a name, not an id, so only its own id is tagged.
+pub(crate) fn smart_playlist(slug: &str, value: &mut SmartPlaylist) {
+    value.id = tag::tag(slug, &value.id);
+}
+
+pub(crate) fn search_part(slug: &str, value: &mut SearchPart) {
+    match value {
+        SearchPart::Tracks(entries) => entries.iter_mut().for_each(|entry| track(slug, entry)),
+        SearchPart::Albums(entries) => entries.iter_mut().for_each(|entry| album(slug, entry)),
+        SearchPart::Artists(entries) => entries
+            .iter_mut()
+            .for_each(|entry| saved_artist(slug, entry)),
+        SearchPart::Playlists(entries) => {
+            entries.iter_mut().for_each(|entry| playlist(slug, entry))
+        }
+    }
+}
+
+/// Each kind's outcome is its own, so a kind that failed is left as its error.
+pub(crate) fn found(slug: &str, value: &mut Found) {
+    for entry in value.tracks.iter_mut().flatten() {
+        track(slug, entry);
+    }
+    for entry in value.albums.iter_mut().flatten() {
+        album(slug, entry);
+    }
+    for entry in value.playlists.iter_mut().flatten() {
+        playlist(slug, entry);
+    }
+    for entry in value.artists.iter_mut().flatten() {
+        saved_artist(slug, entry);
     }
 }
 

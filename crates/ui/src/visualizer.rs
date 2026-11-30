@@ -2,11 +2,11 @@ use gpui::prelude::*;
 use gpui::{
     App, Background, Bounds, Corners, Div, Hsla, IntoElement, PathBuilder, Pixels, Point,
     RenderOnce, Rgba, SharedString, StyleRefinement, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, px,
+    linear_gradient, point, px, relative,
 };
 use i18n::t;
 
-use crate::theme::ActiveTheme as _;
+use crate::theme::{ActiveTheme as _, legible};
 
 const GAP: f32 = 3.;
 /// How wide a bar is drawn, and the space left between two. Thin enough that a strip holds
@@ -28,7 +28,10 @@ const RIDE: f32 = 0.4;
 const FILL: f32 = 0.22;
 const FILL_BASE: f32 = 0.05;
 const LINE_BLUR: f32 = 0.7;
-const CONTRAST: f32 = 0.34;
+/// How many times smaller across each side the glow is drawn before it is stretched back over the
+/// box. Nothing in it is sharper than its blur, so the stretch does not show, and the blur runs on
+/// a quarter of the pixels.
+const GLOW_SHRINK: f32 = 2.;
 /// The band a dot sits in, as a share of the column it owns.
 const DOT: f32 = 0.55;
 /// How tall a peak mark stands, and how much stronger than the bars it is drawn.
@@ -42,8 +45,8 @@ pub const MAX_INTENSITY: f32 = 2.5;
 pub enum VisualizerStyle {
     None,
     Bars,
-    Wave,
     #[default]
+    Wave,
     Both,
     /// Bars growing from the middle, up and down at once.
     Mirror,
@@ -85,6 +88,7 @@ impl VisualizerStyle {
             "none" => Self::None,
             "bars" => Self::Bars,
             "wave" => Self::Wave,
+            "both" => Self::Both,
             "mirror" => Self::Mirror,
             "dots" => Self::Dots,
             "line" => Self::Line,
@@ -914,15 +918,28 @@ fn dots(levels: &Levels, max: Pixels, paint: Paint) -> Div {
         }))
 }
 
+/// The blurred half of the wave, painted in a box `GLOW_SHRINK` times smaller across each side and
+/// stretched back over the visualizer, so the blur filters a fraction of the pixels.
 fn glow(levels: Levels, paint: Paint) -> Div {
-    div().absolute().inset_0().blur(px(GLOW)).child(
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                wave(bounds, &levels, paint, true, true, Pixels::ZERO, window)
-            },
-        )
-        .size_full(),
+    div().absolute().inset_0().child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(relative(1. / GLOW_SHRINK))
+            .h(relative(1. / GLOW_SHRINK))
+            .blur(px(GLOW / GLOW_SHRINK))
+            .layer_scale(GLOW_SHRINK)
+            .layer_scale_origin(point(0., 0.))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        wave(bounds, &levels, paint, true, true, Pixels::ZERO, window)
+                    },
+                )
+                .size_full(),
+            ),
     )
 }
 
@@ -936,6 +953,9 @@ fn line(levels: Levels, paint: Paint, bodied: bool, radius: Pixels) -> impl Into
     .blur(px(LINE_BLUR))
 }
 
+/// Paints the wave into `bounds`. The blurred glow is painted into the visualizer's box divided by
+/// `GLOW_SHRINK` across each side, so every length the wave carries of its own is divided by it
+/// too, and the stretched result matches an unshrunk wave.
 fn wave(
     bounds: Bounds<Pixels>,
     levels: &Levels,
@@ -949,14 +969,18 @@ fn wave(
     if channels.iter().any(|bands| bands.len() < 2) || bounds.size.width <= px(0.) {
         return;
     }
+    let shrink = match blurred {
+        true => GLOW_SHRINK,
+        false => 1.,
+    };
     let width = match blurred {
-        true => STROKE * GLOW_STROKE,
-        false => STROKE,
+        true => STROKE * GLOW_STROKE / shrink,
+        false => STROKE / shrink,
     };
     let inset = px(width / 2.);
     let floor = bounds.origin.y + bounds.size.height;
     let span = (bounds.size.height - inset * 2.).max(px(0.));
-    let rounded = Floor::new(bounds, radius);
+    let rounded = Floor::new(bounds, radius / shrink);
 
     for (bands, weight) in channels.into_iter().zip(CHANNELS) {
         // A band owns a column, not a fence post: its point goes at the middle of the bar the
@@ -1048,19 +1072,4 @@ fn fill(points: &[Point<Pixels>], floor: &Floor, paint: Paint, weight: f32, wind
         paint.faded(FILL * weight, FILL * FILL_BASE * weight),
         window,
     );
-}
-
-/// Keeps `tint` readable on `behind` by pushing its lightness away from the surface's.
-fn legible(tint: Hsla, behind: Hsla) -> Hsla {
-    let distance = (tint.l - behind.l).abs();
-    if distance >= CONTRAST {
-        return tint;
-    }
-    let lighter = behind.l + CONTRAST;
-    let darker = behind.l - CONTRAST;
-    let l = match lighter <= 1. {
-        true => lighter,
-        false => darker.max(0.),
-    };
-    Hsla { l, ..tint }
 }

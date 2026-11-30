@@ -164,7 +164,7 @@ impl ksni::Tray for Item {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Event::Show);
+        self.send(Event::Window);
     }
 
     fn secondary_activate(&mut self, _x: i32, _y: i32) {
@@ -199,12 +199,22 @@ impl ksni::Tray for Item {
 }
 
 fn watched() -> Result<bool> {
-    let bus = zbus::blocking::Connection::session().context("cannot reach the session bus")?;
     let name = zbus::names::BusName::try_from(WATCHER).context("cannot name the watcher")?;
-    zbus::blocking::fdo::DBusProxy::new(&bus)
-        .context("cannot reach the bus daemon")?
-        .name_has_owner(name)
-        .context("cannot ask for the watcher")
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the bus runtime")?
+        .block_on(async {
+            let bus = zbus::Connection::session()
+                .await
+                .context("cannot reach the session bus")?;
+            zbus::fdo::DBusProxy::new(&bus)
+                .await
+                .context("cannot reach the bus daemon")?
+                .name_has_owner(name)
+                .await
+                .context("cannot ask for the watcher")
+        })
 }
 
 fn sandboxed() -> bool {
@@ -212,11 +222,12 @@ fn sandboxed() -> bool {
 }
 
 /// The themed icon to ask the host for, or none when no icon theme on this system has it. A
-/// Flatpak, an AppImage or a `cargo run` puts no `sonora` icon where the host looks, and hosts
-/// such as Quickshell and GNOME's AppIndicator extension draw a placeholder for a name they
-/// cannot find rather than falling back to the pixmap.
+/// Flatpak, AppImage or Snap install or a `cargo run` puts no `sonora` icon where the host looks,
+/// and hosts such as Quickshell and GNOME's AppIndicator extension draw a placeholder for a name
+/// they cannot find rather than falling back to the pixmap.
 fn icon_name(sandboxed: bool) -> String {
-    let packaged = sandboxed || std::env::var_os("APPIMAGE").is_some();
+    let packaged =
+        sandboxed || std::env::var_os("APPIMAGE").is_some() || std::env::var_os("SNAP").is_some();
     match !packaged && themed(ICON_NAME) {
         true => ICON_NAME.to_owned(),
         false => String::new(),

@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ReleaseDate;
+
 /// A size of the same cover that a provider can name without fetching anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverSize {
@@ -54,8 +56,11 @@ impl Contributor {
 #[serde(default)]
 pub struct ArtistRef {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// True when the credit is a plain video channel and not an artist page, as for fan uploads
+    /// on YouTube. Search does not offer such a channel as an artist.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub channel: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +71,38 @@ pub struct Credit {
     pub id: Option<String>,
 }
 
+/// How much a local scan may take from what the previous one recorded. The variants run from
+/// the cheapest to the most thorough, so two pending requests merge into the larger one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScanDepth {
+    /// Trusts every folder whose modification time has not moved, so an edit in place goes
+    /// unnoticed. Startup and Sonora's own tag edits use it.
+    #[default]
+    Quick,
+    /// The Refresh button. It means `Changed` when every folder sits on a local disk and `Quick`
+    /// when any of them is on network storage, where a stat per file costs a round trip.
+    Refresh,
+    /// Lists every folder and stats every file, then reads the tags again of every file whose
+    /// modification time or size moved.
+    Changed,
+    /// Reads the tags of every file again, whatever the index holds for it.
+    Full,
+}
+
+/// Diagnostics and exact file moves discovered by a local library scan.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanReport {
+    pub issues: Vec<String>,
+    pub moved: Vec<(String, String)>,
+    pub moved_albums: Vec<(String, String)>,
+    /// Original file IDs proving the folder scope of each durable album alias.
+    pub album_move_paths: std::collections::HashMap<String, Vec<String>>,
+}
+
 /// A song or episode as a provider lists it. The default is an unplayable track with no id, so a
 /// caller that builds one from `..Default::default()` sets `playable` itself.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Track {
     pub id: Option<String>,
@@ -77,24 +111,40 @@ pub struct Track {
     pub artists: String,
     pub artist_refs: Vec<ArtistRef>,
     pub album: String,
+    /// Who the album is credited to, as the provider names it. Empty when the provider does not
+    /// say, rather than the track's own artists.
+    pub album_artist: String,
     pub album_id: Option<String>,
-    /// When the track came out, as `YYYY-MM-DD`, `YYYY-MM` or `YYYY` like
-    /// `Album::release_date`: the track's own date, else its album's. Empty when the provider
-    /// does not say.
-    #[serde(default)]
-    pub release_date: String,
     pub cover: Option<String>,
     pub duration: Duration,
     pub added_at: Option<i64>,
     pub added_by: Option<Arc<Contributor>>,
+    #[serde(deserialize_with = "crate::calendar::lenient")]
+    pub release_date: Option<ReleaseDate>,
     pub playcount: Option<u64>,
     pub popularity: u32,
     pub explicit: bool,
     pub track_number: u32,
     pub disc_number: u32,
+    pub isrc: Option<String>,
+    pub genres: Vec<String>,
     pub tags: Vec<String>,
+    pub moods: Vec<String>,
+    pub bpm: Option<f32>,
     pub languages: Vec<String>,
     pub credits: Vec<Credit>,
+}
+
+impl Track {
+    /// Returns the track release date, filling in compatible detail from the album.
+    pub fn release_date_with(&self, album_date: Option<ReleaseDate>) -> Option<ReleaseDate> {
+        album_date
+            .filter(|&album| {
+                self.release_date
+                    .is_none_or(|date| date.is_prefix_of(album))
+            })
+            .or(self.release_date)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +163,19 @@ pub struct Playlist {
     /// report, as for a Tidal mix, so a screen leaves it out rather than showing it.
     pub track_count: u32,
     pub modified_at: Option<i64>,
+    /// The provider chooses the tracks itself, as for a Navidrome smart playlist, so none can
+    /// be added, removed or moved by hand even by its owner.
+    pub read_only: bool,
+    /// Revision of the provider snapshot used to build this playlist.
+    #[serde(skip)]
+    pub revision: Option<Vec<u8>>,
+}
+
+impl Playlist {
+    /// Whether the listener can add, remove or move this playlist's tracks.
+    pub fn takes_tracks(&self) -> bool {
+        (self.owned || self.collaborative) && !self.read_only
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,13 +237,24 @@ pub struct Album {
     pub release_type: ReleaseType,
     pub year: i32,
     pub track_count: u32,
-    pub release_date: String,
+    #[serde(deserialize_with = "crate::calendar::lenient")]
+    pub release_date: Option<ReleaseDate>,
     pub label: String,
     pub copyrights: Vec<String>,
     pub added_at: Option<i64>,
 }
 
 impl Album {
+    /// Fills in release dates for tracks loaded alongside this album.
+    pub fn date_tracks(&self, tracks: &mut [Track]) {
+        let date = self
+            .release_date
+            .or_else(|| ReleaseDate::from_parts(self.year, 0, 0));
+        for track in tracks {
+            track.release_date = track.release_date_with(date);
+        }
+    }
+
     /// Credits the album to `artist` when it names no one. A provider calls this on releases
     /// read from an artist's own listing, which often leaves the artist out of each entry.
     pub fn credit(mut self, artist: &ArtistRef) -> Self {
@@ -190,9 +264,37 @@ impl Album {
         }
         self
     }
+
+    /// The record label to show, trimmed. `None` when the provider names no label or the
+    /// placeholder MusicBrainz tags a release with when it has none (`[no label]`).
+    pub fn label_name(&self) -> Option<&str> {
+        let label = self.label.trim();
+        match label.is_empty() || is_no_label(label) {
+            true => None,
+            false => Some(label),
+        }
+    }
+
+    /// The copyright lines to show: the provider's own, minus any that credit the `[no label]`
+    /// placeholder. Empty when the provider gives none.
+    pub fn copyright_lines(&self) -> Vec<&str> {
+        self.copyrights
+            .iter()
+            .map(String::as_str)
+            .filter(|line| !line.to_lowercase().contains(NO_LABEL))
+            .collect()
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The label MusicBrainz tags a release with when it has none.
+const NO_LABEL: &str = "[no label]";
+
+/// Whether `label` is the `[no label]` placeholder, in any letter case.
+fn is_no_label(label: &str) -> bool {
+    label.eq_ignore_ascii_case(NO_LABEL)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AlbumDetail {
     pub album: Album,
     pub tracks: Vec<Track>,
@@ -225,7 +327,7 @@ pub struct Genre {
 
 /// One card of a browse shelf. A provider's home and genre pages mix whatever the shelf holds,
 /// so a track or an artist sits beside albums and playlists in the same row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum GenreItem {
     Playlist(Playlist),
     Album(Album),
@@ -234,14 +336,53 @@ pub enum GenreItem {
     Artist(SavedArtist),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenreSection {
     pub title: String,
     pub items: Vec<GenreItem>,
     pub provider: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One completed category from a provider search.
+pub enum SearchPart {
+    Tracks(Vec<Track>),
+    Albums(Vec<Album>),
+    Artists(Vec<SavedArtist>),
+    Playlists(Vec<Playlist>),
+}
+
+/// What one search found for every kind it looks for. Each kind keeps its own outcome, so a
+/// part the provider refused leaves the others standing.
+#[derive(Debug)]
+pub struct Found {
+    pub tracks: anyhow::Result<Vec<Track>>,
+    pub albums: anyhow::Result<Vec<Album>>,
+    pub playlists: anyhow::Result<Vec<Playlist>>,
+    pub artists: anyhow::Result<Vec<SavedArtist>>,
+}
+
+impl Found {
+    /// Every kind failed with `error`, for a provider that asks for all of them in one request.
+    pub fn failed(error: anyhow::Error) -> Self {
+        let again = || anyhow::anyhow!("{error:#}");
+        Self {
+            albums: Err(again()),
+            playlists: Err(again()),
+            artists: Err(again()),
+            tracks: Err(error),
+        }
+    }
+
+    /// Whether no kind came back at all.
+    pub fn is_failed(&self) -> bool {
+        self.tracks.is_err()
+            && self.albums.is_err()
+            && self.playlists.is_err()
+            && self.artists.is_err()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeFeed {
     /// What the user has been playing lately, in every shape the provider lists it: songs and
     /// videos, but also the albums, playlists and artists they came from.
@@ -250,7 +391,7 @@ pub struct HomeFeed {
     pub sections: Vec<GenreSection>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenreDetail {
     pub name: String,
     pub sections: Vec<GenreSection>,
@@ -306,11 +447,30 @@ pub struct TrackTags {
     pub lyrics: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaylistDetail {
     pub playlist: Playlist,
     pub tracks: Vec<Track>,
     pub continuation: Option<String>,
+}
+
+/// Which end of a list holds the songs added last, for a list that comes in the order its songs
+/// were added but has no date on each. A Date added sort on such a list follows its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    OldestFirst,
+    NewestFirst,
+}
+
+impl Arrival {
+    /// Puts a row the listener just added where the provider will list it: last in an
+    /// oldest-first list, first in a newest-first one.
+    pub fn admit<T>(self, rows: &mut Vec<T>, row: T) {
+        match self {
+            Self::OldestFirst => rows.push(row),
+            Self::NewestFirst => rows.insert(0, row),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -329,7 +489,7 @@ pub struct SavedArtist {
     pub added_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Artist {
     pub name: String,
     pub cover_large: Option<String>,
@@ -338,13 +498,16 @@ pub struct Artist {
     pub banner: Option<String>,
     pub biography: Option<String>,
     pub monthly_listeners: Option<u64>,
+    /// How many accounts follow the artist, when the provider counts followers apart from
+    /// listeners. Left empty rather than zero when the provider does not say.
+    pub followers: Option<u64>,
     pub top_tracks: Vec<Track>,
     pub albums: Vec<Album>,
 }
 
 /// What an artist page fills in once its overview is already on screen. Every list
 /// replaces what `MusicApi::artist` answered with, and an empty one leaves that part alone.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArtistCatalogue {
     pub albums: Vec<Album>,
     pub top_tracks: Vec<Track>,
@@ -355,7 +518,7 @@ pub struct ArtistCatalogue {
 impl ArtistCatalogue {
     /// The most tracks a provider lists for an artist's whole catalogue, and so the most pages
     /// it reads to get there.
-    pub(crate) const TRACKS: usize = 500;
+    pub const TRACKS: usize = 500;
 
     pub fn is_empty(&self) -> bool {
         self.albums.is_empty() && self.top_tracks.is_empty() && self.appears_on.is_empty()
@@ -364,7 +527,7 @@ impl ArtistCatalogue {
     /// A catalogue of every track of an artist: `known`, the ranked tracks the page already
     /// shows, first, then the rest of `everything` in its own order, each track once and at
     /// most `TRACKS` of them.
-    pub(crate) fn every_track(known: &[Track], everything: Vec<Track>) -> Self {
+    pub fn every_track(known: &[Track], everything: Vec<Track>) -> Self {
         if everything.is_empty() {
             return Self::default();
         }
@@ -407,12 +570,6 @@ impl Default for Lyrics {
 }
 
 impl Lyrics {
-    pub fn plain(text: impl Into<String>) -> Self {
-        let text = text.into();
-        let romanized = crate::lyrics::romanize::plain(&text);
-        Self::Plain { text, romanized }
-    }
-
     pub fn synced(&self) -> bool {
         matches!(self, Self::Synced { .. })
     }
@@ -575,11 +732,17 @@ pub struct LyricsQuery {
 }
 
 impl LyricsQuery {
+    /// The track's id when it belongs to `provider`, on whichever of its accounts.
     pub fn id_for(&self, provider: &str) -> Option<&str> {
+        self.key_for(provider).map(|track| track.id.as_str())
+    }
+
+    /// The track and the slug of the account it belongs to, when that account is one of
+    /// `provider`'s.
+    pub fn key_for(&self, provider: &str) -> Option<&TrackKey> {
         self.track
             .as_ref()
-            .filter(|track| track.provider == provider)
-            .map(|track| track.id.as_str())
+            .filter(|track| crate::credentials::kind(track.provider) == provider)
     }
 }
 
@@ -625,6 +788,8 @@ pub enum PinTargetKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinOutcome {
     Updated,
+    /// The provider accepted the write but its list may omit the pin.
+    Accepted,
     LimitReached,
     Outside,
 }
@@ -638,23 +803,10 @@ mod tests {
             id: Some(id.to_owned()),
             name: id.to_owned(),
             playable: true,
-            artists: String::new(),
-            artist_refs: Vec::new(),
-            album: String::new(),
-            album_id: None,
-            cover: None,
             duration: Duration::from_secs(1),
-            added_at: None,
-            added_by: None,
-            playcount: None,
-            popularity: 0,
-            explicit: false,
             track_number: 1,
             disc_number: 1,
-            tags: Vec::new(),
-            languages: Vec::new(),
-            release_date: String::new(),
-            credits: Vec::new(),
+            ..Track::default()
         }
     }
 
@@ -663,14 +815,6 @@ mod tests {
             .iter()
             .filter_map(|track| track.id.as_deref())
             .collect()
-    }
-
-    #[test]
-    fn a_track_saved_before_release_dates_still_loads() {
-        let mut saved = serde_json::to_value(track("a")).unwrap();
-        saved.as_object_mut().unwrap().remove("release_date");
-        let loaded: Track = serde_json::from_value(saved).unwrap();
-        assert_eq!(loaded.release_date, "");
     }
 
     #[test]
@@ -699,6 +843,44 @@ mod tests {
     #[test]
     fn every_track_of_nothing_is_an_empty_catalogue() {
         assert!(ArtistCatalogue::every_track(&[track("a")], Vec::new()).is_empty());
+    }
+
+    fn labelled(label: &str, copyrights: &[&str]) -> Album {
+        Album {
+            label: label.to_owned(),
+            copyrights: copyrights.iter().map(|line| (*line).to_owned()).collect(),
+            ..Album::default()
+        }
+    }
+
+    #[test]
+    fn no_label_placeholder_shows_no_label_or_copyright() {
+        let album = labelled("[no label]", &["℗ 2020 [No Label]"]);
+        assert_eq!(album.label_name(), None);
+        assert!(album.copyright_lines().is_empty());
+        assert_eq!(labelled(" [NO LABEL] ", &[]).label_name(), None);
+    }
+
+    #[test]
+    fn real_label_and_copyrights_are_kept() {
+        let album = labelled(" Warp ", &["℗ 2020 Warp Records", "© 2020 Warp"]);
+        assert_eq!(album.label_name(), Some("Warp"));
+        assert_eq!(
+            album.copyright_lines(),
+            ["℗ 2020 Warp Records", "© 2020 Warp"]
+        );
+    }
+
+    #[test]
+    fn missing_label_is_unchanged() {
+        let album = labelled("", &[]);
+        assert_eq!(album.label_name(), None);
+        assert!(album.copyright_lines().is_empty());
+        assert_eq!(labelled("  ", &["© 2020 Someone"]).label_name(), None);
+        assert_eq!(
+            labelled("", &["© 2020 Someone"]).copyright_lines(),
+            ["© 2020 Someone"]
+        );
     }
 
     #[test]

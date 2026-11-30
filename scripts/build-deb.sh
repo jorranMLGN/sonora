@@ -45,7 +45,7 @@ sed \
   -e "s/@VERSION@/$number/" \
   -e "s/@DATE@/$(date -I)/" \
   -e "s#<launchable type=\"desktop-id\">.*</launchable>#<launchable type=\"desktop-id\">sonora.desktop</launchable>#" \
-  flatpak/io.github.nolight132.sonora.metainfo.xml \
+  packaging/flatpak/io.github.nolight132.sonora.metainfo.xml \
   > target/deb/io.github.nolight132.sonora.metainfo.xml
 
 # One file per icon pack, named the way the AppImage and the macOS bundle name them.

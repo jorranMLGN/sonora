@@ -10,9 +10,12 @@ image.workspace = true
 i18n.workspace = true
 icons.workspace = true
 jiff.workspace = true
+lyrics.workspace = true
 music.workspace = true
 input.workspace = true
 router.workspace = true
+scrobble.workspace = true
+soloist.workspace = true
 ui.workspace = true
 state.workspace = true
 log.workspace = true
@@ -23,3 +26,6 @@ unicode-bidi.workspace = true
 [dev-dependencies]
 etagere.workspace = true
 gpui_platform.workspace = true
+
+[lints]
+workspace = true

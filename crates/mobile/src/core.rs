@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context as _, Result, anyhow};
-use music::soundcloud::SoundCloudProvider;
 use music::{
     Album, MusicApi, MusicProvider, PlaybackFactory, Playlist, ProviderSession, SignIn,
     SignInFailure, SignInProblem, Track, tag, tagged,
 };
+use soundcloud::SoundCloudProvider;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -435,11 +435,11 @@ fn providers(dir: &Path) -> Vec<Arc<dyn MusicProvider>> {
 
 #[cfg(feature = "spotify")]
 fn spotify(dir: &Path) -> Option<Arc<dyn MusicProvider>> {
-    let config = music::spotify::AuthConfig {
+    let config = spotify::AuthConfig {
         cache_dir: dir.join("spotify"),
-        ..music::spotify::AuthConfig::default()
+        ..spotify::AuthConfig::from_env()
     };
-    Some(Arc::new(music::spotify::SpotifyProvider::new(config)))
+    Some(Arc::new(spotify::SpotifyProvider::new(config)))
 }
 
 #[cfg(not(feature = "spotify"))]
@@ -449,9 +449,7 @@ fn spotify(_dir: &Path) -> Option<Arc<dyn MusicProvider>> {
 
 #[cfg(feature = "youtube")]
 fn youtube(dir: &Path) -> Option<Arc<dyn MusicProvider>> {
-    Some(Arc::new(music::youtube::YouTubeProvider::at(
-        dir.join("youtube"),
-    )))
+    Some(Arc::new(youtube::YouTubeProvider::at(dir.join("youtube"))))
 }
 
 #[cfg(not(feature = "youtube"))]
@@ -520,11 +518,13 @@ pub(crate) fn prompt_sink(
 ) -> music::PromptSink {
     Arc::new(move |prompt| {
         let prompt = match prompt {
-            music::SignInPrompt::Url(url) => Prompt::Url { url },
+            // The phone opens a page a sign-in finishes on the same way as one it starts on.
+            music::SignInPrompt::Url(url) | music::SignInPrompt::Window(url) => Prompt::Url { url },
             music::SignInPrompt::Code { code, url } => Prompt::Code { code, url },
             music::SignInPrompt::Secret => Prompt::Secret { web: web.clone() },
             music::SignInPrompt::Accounts(choices) => Prompt::Accounts {
                 choices: choices
+                    .accounts
                     .into_iter()
                     .map(|choice| crate::AccountChoice {
                         id: choice.id,

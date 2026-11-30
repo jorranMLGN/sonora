@@ -20,6 +20,7 @@
 \
 [![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/a8N8Tx23rV)
 [![Matrix](https://img.shields.io/badge/Matrix-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#sonora:nolight.dev)
+[![Support us](https://img.shields.io/badge/Support_us-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/R5A72AGYNZ)
 
 ### A native, familiar music streaming client
 
@@ -30,15 +31,15 @@ Stream from your favorite services and play local files — all in one **native*
     <table>
       <tr>
         <td colspan="2">
-          <img width="1556" height="967" alt="image" src="https://github.com/user-attachments/assets/c797cb19-9631-45b0-91b6-695f28f4143d" />
+          <img width="1660" height="1030" alt="Fullscreen lyrics of The Emptiness Machine" src="./.github/screenshots/now-playing.png" />
         </td>
       </tr>
       <tr>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/b556bcd0-2823-485f-83f3-41e1099fdc45" />
+          <img width="1660" height="1030" alt="The Eternal Blue album with the queue open" src="./.github/screenshots/album.png" />
         </td>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/f27400ab-9264-4d82-9a70-e0a60e0c3a5f" />
+          <img width="1660" height="1030" alt="The Kinokoteikoku artist page with romanized lyrics" src="./.github/screenshots/artist.png" />
         </td>
       </tr>
     </table>
@@ -68,12 +69,6 @@ Install with [Brew](https://brew.sh/):
 brew install --cask nolight132/tap/sonora
 ```
 
-After installing (thanks Apple):
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Sonora.app
-```
-
 Or install the [disk image](https://github.com/sonorahq/sonora/releases/latest), which updates itself.
 
 ### Linux
@@ -98,6 +93,14 @@ yay -S sonora
 flatpak install --user https://sonorahq.github.io/sonora/sonora.flatpakref
 ```
 
+#### Snap
+
+Install from the [Snap Store](https://snapcraft.io/sonora): 
+
+```sh
+sudo snap install sonora
+```
+
 #### AppImage
 
 Download from the [latest release](https://github.com/sonorahq/sonora/releases/latest), make it executable and run
@@ -108,26 +111,60 @@ chmod +x sonora-*.AppImage
 ./sonora-*.AppImage
 ```
 
+#### Other distributions
+
+Some distributions package Sonora themselves. [Repology](https://repology.org/project/sonora/versions) lists them.
+
+[![Packaging status](https://repology.org/badge/vertical-allrepos/sonora.svg)](https://repology.org/project/sonora/versions)
+
 ### Nix
 
-Add either of those inputs:
+Pick a channel with the input's ref and install `inputs.sonora.packages.${system}.default`:
 
 ```nix
-inputs.sonora.url = "github:sonorahq/sonora";
+inputs.sonora.url = "github:sonorahq/sonora/stable";   # the latest release
+inputs.sonora.url = "github:sonorahq/sonora/nightly";  # the nightly
+inputs.sonora.url = "github:sonorahq/sonora";          # main
 ```
 
-```text
-inputs.sonora.packages.${system}.default     (prebuilt where available, else from source)
-inputs.sonora.packages.${system}.sonora      (same as default)
-inputs.sonora.packages.${system}.sonora-bin  (prebuilt, x86_64-linux, aarch64-linux, aarch64-darwin)
-inputs.sonora.packages.${system}.sonora-src  (always built from source)
+Every channel is built for x86_64-linux and aarch64-linux and pushed to a binary cache, and `stable` only moves to a
+release once its build is there. Trust the cache and Nix downloads Sonora instead of compiling it:
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://sonora.cachix.org" ];
+  extra-trusted-public-keys = [ "sonora.cachix.org-1:qbPeDsvZPbwUWHpQS5Oe0bjz5oHAVscHem+MCzwrc9Q=" ];
+};
 ```
 
 Building from source on macOS needs Xcode added to the Nix store, because the shaders compile with Apple's Metal compiler.
 
-Configuration with Home Manager is provided by the module under `programs.sonora`.
+Configuration with NixOS or Home Manager is provided by the module under `programs.sonora`.
+
+```nix
+{ inputs, ... }: {
+  imports = [ inputs.sonora.nixosModules.default ]; # NixOS
+  # imports = [ inputs.sonora.homeModules.default ]; # Home Manager
+  programs.sonora = {
+    enable = true;
+    settings = {
+      provider = "youtube";
+      gapless = true;
+      appearance.theme = "dark";
+    };
+  };
+}
+```
 
 ### Windows
+
+#### WinGet
+
+Install with [WinGet](https://github.com/microsoft/winget-cli), which comes with Windows 10 and 11:
+
+```powershell
+winget install SonoraHQ.Sonora
+```
 
 #### Installer
 
@@ -141,7 +178,7 @@ Download the latest `windows-msvc.exe` for your architecture from [Releases](htt
 
 ### Nightly
 
-[Nightly builds](https://github.com/sonorahq/sonora/releases/tag/nightly) are available.
+[Nightly builds](https://github.com/sonorahq/sonora/releases/tag/nightly-build) are available.
 
 ```sh
 brew install --cask nolight132/tap/sonora-nightly
@@ -160,21 +197,24 @@ Discord is the primary one, but we do have a Matrix bridge.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1590/1590 | 100% |
-| Deutsch (`de`) | 1105/1590 | 69% |
-| Español (`es`) | 1105/1590 | 69% |
-| Français (`fr`) | 1106/1590 | 70% |
-| Italiano (`it`) | 1105/1590 | 69% |
-| Bahasa Indonesia (`id`) | 1105/1590 | 69% |
-| 日本語 (`ja`) | 1105/1590 | 69% |
-| Русский (`ru`) | 1158/1590 | 73% |
-| Українська (`uk`) | 1114/1590 | 70% |
-| Polski (`pl`) | 1114/1590 | 70% |
-| Čeština (`cs`) | 1105/1590 | 69% |
-| Português (Brasil) (`pt-BR`) | 1105/1590 | 69% |
-| 简体中文 (`zh-CN`) | 1105/1590 | 69% |
-| Türkçe (`tr`) | 1105/1590 | 69% |
-| Shqip (`sq`) | 1105/1590 | 69% |
+| English (`en-US`) | 1804/1804 | 100% |
+| Deutsch (`de`) | 1429/1804 | 79% |
+| Español (`es`) | 1429/1804 | 79% |
+| Français (`fr`) | 1429/1804 | 79% |
+| Italiano (`it`) | 1429/1804 | 79% |
+| Bahasa Indonesia (`id`) | 1429/1804 | 79% |
+| 日本語 (`ja`) | 1429/1804 | 79% |
+| 한국어 (`ko`) | 1434/1804 | 79% |
+| Русский (`ru`) | 1436/1804 | 80% |
+| Українська (`uk`) | 1436/1804 | 80% |
+| Polski (`pl`) | 1436/1804 | 80% |
+| Čeština (`cs`) | 1429/1804 | 79% |
+| Português (Brasil) (`pt-BR`) | 1429/1804 | 79% |
+| Português (Portugal) (`pt-PT`) | 1428/1804 | 79% |
+| 简体中文 (`zh-CN`) | 1429/1804 | 79% |
+| Türkçe (`tr`) | 1429/1804 | 79% |
+| Shqip (`sq`) | 1429/1804 | 79% |
+| Tiếng Việt (`vi`) | 1428/1804 | 79% |
 
 <!-- i18n:end -->
 
@@ -193,7 +233,6 @@ Discord is the primary one, but we do have a Matrix bridge.
 Sonora is built with the help of some incredible open-source projects, including:
 
 - [Zed](https://github.com/zed-industries/zed) — a wonderful editor (~~ab~~)used by all core team members. Conveniently provides `gpui` — their native Rust rendering stack.
-- [librespot](https://github.com/librespot-org/librespot) — Spotify playback and library integration.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — certain YouTube ideas implemented in [ytmusic-rs](https://github.com/sonorahq/ytmusic-rs) :)
 
 ## Code signing policy
@@ -202,10 +241,14 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
 The Windows executable and installer are built by GitHub Actions from this repository and signed
-through SignPath.
+through SignPath. The macOS app and disk image are built the same way, signed with Sonora's
+Developer ID certificate and notarized by Apple.
 
 - Reviewers: members of sonorahq
 - Approvers: [@nolight132](https://github.com/nolight132)
+
+What Sonora sends over the network, and to whom, is described in the
+[privacy policy](docs/PRIVACY.md).
 
 ## License
 
@@ -223,4 +266,4 @@ Open Font License 1.1) and four interchangeable icon sets:
 [Remix Icon](https://remixicon.com) 4.8.0 (Apache 2.0) and the
 [Solar](https://www.figma.com/community/file/1166831539721848736) Linear set
 (CC BY 4.0, by 480 Design). Each pack keeps its licence beside its files in
-`assets/icons`. `THIRD-PARTY.md` lists every bundled dependency.
+`assets/icons`. [`docs/THIRD-PARTY.md`](docs/THIRD-PARTY.md) lists every bundled dependency.

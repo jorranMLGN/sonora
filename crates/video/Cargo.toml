@@ -12,3 +12,6 @@ log.workspace = true
 mp4.workspace = true
 openh264.workspace = true
 reqwest.workspace = true
+
+[lints]
+workspace = true

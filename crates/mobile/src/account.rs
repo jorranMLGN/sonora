@@ -163,7 +163,7 @@ pub fn answer(slug: String, input: String) -> Answer<()> {
         .get(slug.as_str())
         .with_context(|| format!("no sign-in to {slug} is waiting for an answer"))?;
     let input = match waiting.cookie {
-        Some(name) => cookie(&input, name).map_or(input.clone(), str::to_owned),
+        Some(name) => cookie(&input, name).map_or_else(|| input.clone(), str::to_owned),
         None => input,
     };
     waiting
@@ -239,9 +239,11 @@ pub fn problem(problem: SignInProblem) -> Problem {
         // Apple Music, the one provider that reports a missing subscription, is not on the phone
         SignInProblem::Premium | SignInProblem::Subscription => Problem::Premium,
         SignInProblem::Region => Problem::Region,
-        SignInProblem::Credentials => Problem::Credentials,
+        // The phone has no word of its own for a refused password, so it reads as credentials.
+        SignInProblem::Credentials | SignInProblem::Password => Problem::Credentials,
         SignInProblem::Secret => Problem::Secret,
-        SignInProblem::Network => Problem::Network,
+        // A network the provider blocks is, for the listener, a network to change.
+        SignInProblem::Network | SignInProblem::Blocked => Problem::Network,
         SignInProblem::Cancelled => Problem::Cancelled,
         SignInProblem::Refused => Problem::Refused,
     }

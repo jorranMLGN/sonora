@@ -1,23 +1,34 @@
+use std::collections::HashMap;
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::Decorations;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div};
+use gpui::{AnyElement, App, SharedString, Window, div, px};
 use gpui::{
     AnyView, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Render,
 };
 use ui::TrafficLightControls;
 use ui::WindowControls;
-use ui::{ActiveTheme as _, Button, Spin};
+use ui::{ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Spin, SubmenuState};
 
 use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
+use i18n::t;
 use input::Refresh;
-use router::Navigation;
-use state::{AppSettings, Sonora};
+use router::{Destination, Navigation, SettingsPage, navigate, open_settings};
+use state::{AppSettings, ProviderInfo, Session, Sonora, Source};
 
 const SYSTEM_ZOOMS: bool = cfg!(target_os = "windows");
+/// The rule between the current screen's controls and the account and sidebar segment.
+const SEGMENT_RULE: Pixels = px(1.);
+/// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
+/// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
+const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
+    Some(branch) if !branch.is_empty() => Some(branch),
+    _ => None,
+};
 
 /// Tells whether the page a refresh reloaded is still waiting for its data.
 pub(crate) type Busy = Box<dyn Fn(&App) -> bool>;
@@ -45,6 +56,8 @@ pub(crate) struct TitleBarOptions {
     pub sidebar_open: bool,
     pub sidebar_right: Option<bool>,
     pub border: bool,
+    /// Gives the bar the chrome's colour, for a shell whose page lies on it as a sheet.
+    pub sheet: bool,
     pub content: Option<AnyView>,
     /// Lets the fullscreen ambient background show through behind the controls.
     pub transparent: bool,
@@ -57,6 +70,7 @@ impl Default for TitleBarOptions {
             sidebar_open: false,
             sidebar_right: None,
             border: true,
+            sheet: false,
             content: None,
             transparent: false,
         }
@@ -79,6 +93,11 @@ pub(crate) struct TitleBar {
     /// The refresh icon's turn, which springs back to rest once `busy` is gone.
     spin: Spin,
     downloads: Entity<DownloadsButton>,
+    /// The account menu's group, so it closes when another of the bar's menus opens.
+    popovers: Popovers,
+    /// The account menu's submenu for each provider with several accounts, by the provider's
+    /// slug, kept between frames so an open one stays open.
+    providers: HashMap<&'static str, SubmenuState>,
 }
 
 impl EventEmitter<TitleBarEvent> for TitleBar {}
@@ -94,6 +113,8 @@ impl TitleBar {
         })
         .detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&Sonora::global(cx).session.clone(), |_, _, cx| cx.notify())
+            .detach();
         Self {
             navigation,
             settings,
@@ -102,6 +123,8 @@ impl TitleBar {
             busy: None,
             spin: Spin::default(),
             downloads: cx.new(DownloadsButton::new),
+            popovers: Popovers::default(),
+            providers: HashMap::new(),
         }
     }
 
@@ -138,7 +161,7 @@ impl TitleBar {
         div()
             .id("titlebar-history")
             .role(Role::Toolbar)
-            .aria_label(i18n::lookup("nav-history", None))
+            .aria_label(i18n::lookup("nav-trail", None))
             .flex()
             .flex_none()
             .items_center()
@@ -218,6 +241,170 @@ impl TitleBar {
             )
     }
 
+    /// Keeps one submenu state for every provider that keeps an account per server and has one,
+    /// and drops the states of providers that no longer do.
+    fn keep_provider_menus(&mut self, cx: &App) {
+        let kinds: Vec<&'static str> = Sonora::global(cx)
+            .session
+            .read(cx)
+            .providers()
+            .filter(|info| info.spare || info.several)
+            .map(|info| info.kind)
+            .collect();
+        self.providers.retain(|kind, _| kinds.contains(kind));
+        for kind in kinds {
+            self.providers.entry(kind).or_default();
+        }
+    }
+
+    /// The account button and the menu it opens: the connected services to switch between, a
+    /// stored guest session, offline, a way to manage them, then Settings. Guest mode
+    /// itself starts from its provider's sign-in. Holding the button opens only the accounts.
+    fn account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = Sonora::global(cx).session.clone();
+        let mut infos: Vec<ProviderInfo> = Vec::new();
+        let mut offline = None;
+        for source in session.read(cx).sources() {
+            match source {
+                Source::Account(info) => infos.push(info),
+                Source::Offline { active, .. } => offline = Some(active),
+            }
+        }
+        let guest = || {
+            infos.iter().find(|info| info.guest).map(|info| {
+                switch_item(&session, info.slug, t!("login-guest-title"), info.active)
+                    .icon("icons/hat-glasses.svg")
+            })
+        };
+        let stored: Vec<&ProviderInfo> = infos
+            .iter()
+            .filter(|info| info.stored && !info.guest)
+            .collect();
+        // The hold menu lists every stored account flat, each named with its server, so one drag
+        // reaches any of them. Offline joins it only when it can start without asking for a folder.
+        let ready = offline.filter(|&active| active || !session.read(cx).local_paths().is_empty());
+        let quick = stored
+            .iter()
+            .map(|info| {
+                let label = match crate::shared::account_label(info) {
+                    Some(server) => t!(
+                        "account-service-server",
+                        service = info.name,
+                        server = &server
+                    ),
+                    None => info.name.into(),
+                };
+                switch_item(&session, info.slug, label, info.active)
+                    .icon(crate::shared::provider_logo(info.slug))
+            })
+            .chain(guest())
+            .chain(ready.map(|active| offline_item(&session, active)));
+        let mut groups: Vec<Vec<&ProviderInfo>> = Vec::new();
+        for &info in &stored {
+            match groups.iter_mut().find(|group| group[0].kind == info.kind) {
+                Some(group) => group.push(info),
+                None => groups.push(vec![info]),
+            }
+        }
+        let spares: Vec<(&'static str, &'static str)> = infos
+            .iter()
+            .filter(|info| info.spare)
+            .map(|info| (info.kind, info.slug))
+            .collect();
+        // a provider that keeps an account per server opens a submenu of its accounts, each under
+        // the name that tells it apart, and a way to add another. Any other switches at once.
+        let mut services: Vec<MenuItem> = Vec::new();
+        for group in groups {
+            let (kind, name) = (group[0].kind, group[0].name);
+            let spare = spares
+                .iter()
+                .find(|(spared, _)| *spared == kind)
+                .map(|(_, slug)| *slug);
+            let Some(state) = self.providers.get(kind).cloned() else {
+                services.extend(group.into_iter().map(|info| {
+                    switch_item(&session, info.slug, info.name.into(), info.active)
+                        .icon(crate::shared::provider_logo(info.slug))
+                }));
+                continue;
+            };
+            let active = group.iter().any(|info| info.active);
+            let accounts = group.iter().map(|info| {
+                let label = crate::shared::account_label(info)
+                    .unwrap_or_else(|| SharedString::from(info.name));
+                switch_item(&session, info.slug, label, info.active)
+            });
+            let add = spare.map(|spare| {
+                MenuItem::new(
+                    SharedString::from(format!("account-{kind}-add")),
+                    t!("settings-provider-add-server"),
+                )
+                .icon("icons/plus.svg")
+                .on_click(move |_, _, cx| crate::screens::settings::add_server(spare, cx))
+            });
+            let rule = add
+                .as_ref()
+                .map(|_| MenuItem::separator(SharedString::from(format!("account-{kind}-rule"))));
+            services.push(
+                MenuItem::new(SharedString::from(format!("account-{kind}-group")), name)
+                    .icon(crate::shared::provider_logo(kind))
+                    .selected(active)
+                    .submenu(
+                        Menu::new(SharedString::from(format!("account-{kind}-menu")))
+                            .w(Picker::REGULAR)
+                            .name(name)
+                            .items(accounts)
+                            .items(rule)
+                            .items(add),
+                        state,
+                    ),
+            );
+        }
+        services.extend(guest());
+        services.extend(offline.map(|active| offline_item(&session, active)));
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Picker::icon("account", &self.popovers, "icons/circle-user-round.svg")
+                    .tooltip("tool-account")
+                    .name(t!("tool-account"))
+                    .width(Picker::REGULAR)
+                    .items(services)
+                    .hold_items(quick)
+                    .item(MenuItem::separator("account-services"))
+                    .item(
+                        MenuItem::new("account-manage", t!("account-manage"))
+                            .icon("icons/user-round.svg")
+                            .on_click(|_, _, cx| {
+                                navigate(Destination::Settings(SettingsPage::Accounts), cx)
+                            }),
+                    )
+                    .item(MenuItem::separator("account-pages"))
+                    .item(
+                        MenuItem::new("account-settings", t!("nav-settings"))
+                            .icon("icons/settings.svg")
+                            .on_click(|_, _, cx| open_settings(cx)),
+                    ),
+            )
+    }
+
+    /// The thin upright rule that sets the account and sidebar segment apart from the controls
+    /// of the current screen.
+    fn segment_rule(cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+
+        div()
+            .flex_none()
+            .w(SEGMENT_RULE)
+            .h(theme.metrics.control_small / 2.)
+            .mx_1()
+            .bg(theme.border)
+    }
+
     fn toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let icon = match self.options.sidebar_open {
             true => "icons/panel-left-close.svg",
@@ -245,6 +432,7 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_provider_menus(cx);
         let theme = cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         let navigation = self.options.navigation;
@@ -266,9 +454,11 @@ impl Render for TitleBar {
         let decorated = cfg!(not(target_os = "macos")) && controls;
         let leading = decorated && settings.controls_on_left();
         #[cfg(not(target_os = "macos"))]
-        let traffic_light = settings.traffic_light_controls();
+        let traffic_light = settings
+            .traffic_light_controls()
+            .then(|| settings.traffic_light_reversed());
         #[cfg(target_os = "macos")]
-        let traffic_light = false;
+        let traffic_light = None;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let radius = crate::chrome::window_radius(settings, cx, window);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -283,9 +473,17 @@ impl Render for TitleBar {
             .h(height)
             .flex_none()
             .when_some(radius, |this, radius| this.rounded_t(radius))
-            .when(!self.options.transparent && !theme.transparent, |this| {
-                this.bg(theme.background)
-            })
+            // A sheet's bar is chrome, which paints its own part of any window. The page colour
+            // a see-through window gets from the root, under every shell without a sheet.
+            .when(
+                !self.options.transparent && (self.options.sheet || !theme.transparent),
+                |this| {
+                    this.bg(match self.options.sheet {
+                        true => theme.sidebar,
+                        false => theme.background,
+                    })
+                },
+            )
             // The height is a border box, so a bar that drops its border centres its controls
             // one pixel lower than one that keeps it. The edge is always an edge; only its
             // colour goes, and fullscreen's controls land where the workspace's do.
@@ -346,6 +544,7 @@ impl Render for TitleBar {
                     .gap_1()
                     .items_center()
                     .when(navigation, |this| this.child(self.history(window, cx)))
+                    .when(dev_badge_shown(), |this| this.child(dev_badge()))
                     .child(div().flex_1())
                     .when(navigation, |this| {
                         this.child(
@@ -356,25 +555,41 @@ impl Render for TitleBar {
                                 .child(self.downloads.clone()),
                         )
                     })
-                    .children(content)
-                    .map(|this| match sidebar_right.is_some() {
+                    .map(|this| match (navigation, content) {
+                        (true, Some(content)) => this.child(content).child(Self::segment_rule(cx)),
+                        (_, content) => this.children(content),
+                    })
+                    .map(|this| match navigation || sidebar_right.is_some() {
                         true => this.pr_1(),
                         false => this.pr_3(),
                     }),
             )
-            .when_some(sidebar_right, |this, open| {
-                this.child(div().flex_none().pr_3().child(self.lyrics_toggle(open, cx)))
+            .when(navigation || sidebar_right.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .pr_3()
+                        .when(navigation, |this| this.child(self.account(cx)))
+                        .when_some(sidebar_right, |this, open| {
+                            this.child(self.lyrics_toggle(open, cx))
+                        }),
+                )
             })
             .when(decorated && !leading, |this| {
                 this.child(
                     div()
                         .flex_none()
-                        .when(cfg!(target_os = "windows") && !traffic_light, |this| {
-                            this.h_full().self_stretch()
-                        })
-                        .when(!cfg!(target_os = "windows") || traffic_light, |this| {
-                            this.pr_2()
-                        })
+                        .when(
+                            cfg!(target_os = "windows") && traffic_light.is_none(),
+                            |this| this.h_full().self_stretch(),
+                        )
+                        .when(
+                            !cfg!(target_os = "windows") || traffic_light.is_some(),
+                            |this| this.pr_2(),
+                        )
                         .child(window_controls(false, traffic_light)),
                 )
             })
@@ -421,10 +636,54 @@ fn traffic_lights_inset(settings: &AppSettings, height: Pixels) -> Option<Pixels
     None
 }
 
-fn window_controls(leading: bool, traffic_light: bool) -> AnyElement {
+/// Whether the title bar shows the dev badge. A debug build shows it unless `SONORA_DEV_BADGE=0`
+/// hides it, for screenshots that should look like a release.
+fn dev_badge_shown() -> bool {
+    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        && *SHOWN.get_or_init(|| std::env::var("SONORA_DEV_BADGE").as_deref() != Ok("0"))
+}
+
+/// The tag a debug build carries in its title bar, so it is never mistaken for a release. It names
+/// the branch the build came from, or says "dev" when the build saw no branch. A long branch is cut
+/// off at the badge's edge, which gives way before the bar's other controls do.
+fn dev_badge() -> impl IntoElement {
+    let (label, text) = match BRANCH {
+        Some(branch) => (
+            t!("app-dev-build-branch", branch = branch),
+            SharedString::new_static(branch),
+        ),
+        None => (t!("app-dev-build"), t!("app-dev-badge")),
+    };
+    div()
+        .id("dev-badge")
+        .role(Role::Label)
+        .aria_value(label)
+        .min_w_0()
+        .ml_1()
+        .child(Badge::text(text).justify_start().overflow_hidden())
+}
+
+/// Opens the screen chosen as the startup page in Settings, where a newly switched provider lands.
+fn open_startup(cx: &mut App) {
+    let sonora = Sonora::global(cx);
+    let settings = sonora.settings.read(cx);
+    let (startup, provider) = (
+        settings.startup().to_owned(),
+        settings.provider().to_owned(),
+    );
+    let slugs = sonora.session.read(cx).active_slugs();
+    navigate(router::startup(&startup, &provider, &slugs), cx);
+}
+
+/// The window controls Sonora draws. `traffic_light` holds whether the dots are reversed when
+/// they are drawn as traffic lights, and is `None` for the plain controls.
+fn window_controls(leading: bool, traffic_light: Option<bool>) -> AnyElement {
     match traffic_light {
-        true => TrafficLightControls::new(leading).into_any_element(),
-        false => WindowControls::new(leading).into_any_element(),
+        Some(reversed) => TrafficLightControls::new(leading)
+            .reversed(reversed)
+            .into_any_element(),
+        None => WindowControls::new(leading).into_any_element(),
     }
 }
 
@@ -435,4 +694,44 @@ fn titlebar_double_click(window: &Window) {
     window.titlebar_double_click();
     #[cfg(not(target_os = "macos"))]
     window.zoom_window();
+}
+
+/// The account menu row that switches to the account `slug`, and opens the start screen once the
+/// switch takes.
+fn switch_item(
+    session: &Entity<Session>,
+    slug: &'static str,
+    label: SharedString,
+    active: bool,
+) -> MenuItem {
+    let session = session.clone();
+    MenuItem::new(SharedString::from(format!("account-{slug}")), label)
+        .selected(active)
+        .on_click(move |_, _, cx| {
+            let before = session.read(cx).provider_slug();
+            session.update(cx, |session, cx| session.switch(slug, cx));
+            if session.read(cx).provider_slug() != before {
+                open_startup(cx);
+            }
+        })
+}
+
+/// The account menu's offline entry. Picking it with no music folder chosen asks for one first.
+fn offline_item(session: &Entity<Session>, active: bool) -> MenuItem {
+    let session = session.clone();
+    MenuItem::new("account-offline", t!("login-offline-title"))
+        .icon(crate::shared::blend::LOCAL_MARK)
+        .selected(active)
+        .on_click(move |_, _, cx| {
+            if session.read(cx).local_only() {
+                return;
+            }
+            match session.read(cx).local_paths().is_empty() {
+                true => crate::shared::local::choose_offline_folder(open_startup, cx),
+                false => {
+                    session.update(cx, |session, cx| session.use_local(cx));
+                    open_startup(cx);
+                }
+            }
+        })
 }

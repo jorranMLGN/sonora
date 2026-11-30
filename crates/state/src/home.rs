@@ -139,14 +139,14 @@ impl Home {
         self.feed(cx);
     }
 
-    /// The shelf Quick picks are mixed from when no provider sent any: the local files while
-    /// the streaming provider is only a guest session, the streaming library otherwise.
+    /// The shelf Quick picks are mixed from when no provider sent any: the local files in an
+    /// offline run or while the streaming provider is only a guest session, the streaming
+    /// library otherwise.
     fn shelf(&self, cx: &App) -> Shelf {
         let session = self.session.read(cx);
-        if session.guest() {
-            Shelf::Local
-        } else {
-            Shelf::Streaming
+        match session.guest() {
+            true => Shelf::Local,
+            false => session.primary_shelf(),
         }
     }
 
@@ -176,12 +176,14 @@ impl Home {
         cx.notify();
     }
 
-    /// Fetches the feed again from the provider and refreshes the library shelf it mixes Quick
-    /// picks from. The page shows its loading shelves until the new feed lands.
+    /// Fetches the feed again and refreshes the library it mixes Quick picks from. Local folders
+    /// are rescanned first, so files added outside Sonora appear too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let shelf = self.shelf(cx);
-        self.library
-            .update(cx, |library, cx| library.refresh(shelf, cx));
+        self.library.update(cx, |library, cx| match shelf.local() {
+            true => library.reload(shelf, cx),
+            false => library.refresh(shelf, cx),
+        });
         self.reload(cx);
     }
 
@@ -362,7 +364,7 @@ impl Home {
             .filter(|picks| picks.starts_with(&self.picks));
         held |= !grown || (feed.quick_picks.is_some() && quick_picks.is_none());
 
-        self.pending = held.then_some(feed.clone());
+        self.pending = held.then_some(feed);
         self.take(
             HomeFeed {
                 listen_again,
@@ -477,16 +479,27 @@ impl Home {
             return;
         }
 
+        // Sections are told apart by the feed of the account that sent them, not by the name
+        // they are credited with, since two accounts of one service share a name.
+        let asking: Vec<_> = asking
+            .into_iter()
+            .map(|(slug, name, client)| {
+                let mine: Vec<GenreSection> = match self.feeds.get(slug) {
+                    Some(feed) => sections
+                        .iter()
+                        .filter(|section| feed.sections.contains(section))
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                };
+                (name, client, mine)
+            })
+            .collect();
         let io = self.io.clone();
         self.naming = Some(cx.spawn(async move |this, cx| {
             let sent: Vec<_> = asking
                 .into_iter()
-                .map(|(_, name, client)| {
-                    let mine: Vec<GenreSection> = sections
-                        .iter()
-                        .filter(|section| section.provider.as_deref() == Some(name))
-                        .cloned()
-                        .collect();
+                .map(|(name, client, mine)| {
                     (
                         name,
                         io.spawn(async move { client.name_home_playlists(mine).await }),
@@ -699,6 +712,7 @@ mod tests {
             artist_refs: vec![ArtistRef {
                 name: format!("Artist {artist}"),
                 id: Some(format!("artist-{artist}")),
+                channel: false,
             }],
             duration: Duration::from_secs(180),
             ..Default::default()

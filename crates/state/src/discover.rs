@@ -12,7 +12,7 @@ use music::{Album, MusicApi, Shape, Track};
 use serde::{Deserialize, Serialize};
 use storage::Cache;
 
-use crate::releases::day_of;
+use crate::releases::released_on;
 use crate::{History, HistoryState, Io, Library, LibraryPart, Session, SessionEvent, Shelf, join};
 
 /// How many followed artists are asked for their albums, most recently followed first.
@@ -45,7 +45,7 @@ const RETRIES: [Duration; 3] = [
 
 /// A radio mix: the history track it grew from and the tracks the provider answered with,
 /// minus anything the user already played or favorited.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mix {
     pub seed: Track,
     pub tracks: Vec<Track>,
@@ -600,7 +600,7 @@ fn fresh(albums: impl IntoIterator<Item = Album>, today: i64) -> Vec<Album> {
     let mut dated: Vec<(i64, Album)> = albums
         .into_iter()
         .filter_map(|album| {
-            let day = day_of(&album.release_date)?;
+            let day = released_on(album.release_date)?;
             (day <= today && today - day <= FRESH).then_some((day, album))
         })
         .filter(|(_, album)| seen.insert(release_key(album)))

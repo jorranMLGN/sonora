@@ -9,9 +9,10 @@ use rusqlite::{Connection, params, params_from_iter};
 use storage::Database;
 
 use crate::playback::PlaybackEvent;
-use crate::{Io, Outcome, Playback, Session, SessionEvent, Toast, Toasts, join};
+use crate::{Io, Outcome, Playback, Session, SessionEvent, Toast, Toasts, Whence, join};
 
-const LOCAL_LIMIT: usize = 500;
+/// How many plays of one account the history keeps, on disk and in the list.
+const LOCAL_LIMIT: usize = 5000;
 /// Every column of `plays`, in the order a [`Row`] holds them.
 const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \
                        artist_refs, album, album_id, cover, duration_ms, explicit";
@@ -86,7 +87,7 @@ impl Store {
                        ORDER BY played_at DESC
                        LIMIT ?2
                    )",
-                params![scope, LOCAL_LIMIT],
+                params![scope, LOCAL_LIMIT as i64],
             )
             .context("cannot trim listening history")?;
         Ok(())
@@ -190,7 +191,7 @@ impl Store {
             )
             .context("cannot prepare listening history read")?;
         let rows = query
-            .query_map(params![scope, LOCAL_LIMIT], |row| {
+            .query_map(params![scope, LOCAL_LIMIT as i64], |row| {
                 let provider: String = row.get(11)?;
                 let tagged = |id: String| music::tag::tag(&provider, &id);
                 let refs = row.get_ref(5)?.as_str()?;
@@ -296,7 +297,8 @@ impl History {
                     this.reset(cx);
                 }
             }
-            SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
+            SessionEvent::LocalChanged => this.refresh(cx),
+            SessionEvent::WentOffline => {}
         })
         .detach();
         cx.subscribe(&playback, |this, _, event, cx| match event {
@@ -632,15 +634,27 @@ impl History {
             return;
         };
         let track_id = track_id.to_owned();
+        let playlist_id = self
+            .playback
+            .read(cx)
+            .origin(cx)
+            .filter(|origin| origin.whence == Whence::Playlist)
+            .map(|origin| origin.id.clone());
         self.io.spawn(async move {
-            if let Err(error) = client.report_play(&track_id).await {
+            if let Err(error) = client.report_play(&track_id, playlist_id.as_deref()).await {
                 log::warn!("history: cannot report the play to the provider: {error:#}");
             }
         });
     }
 
     fn scope(&self, cx: &Context<Self>) -> Option<String> {
-        let profile = self.session.read(cx).profile()?;
+        let session = self.session.read(cx);
+        // an offline run has no profile of its own, so its plays are kept as the local account's
+        if session.local_only() {
+            let local = session.local_slug();
+            return Some(format!("{local}:{local}"));
+        }
+        let profile = session.profile()?;
         Some(profile.id.clone())
     }
 

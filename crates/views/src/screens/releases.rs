@@ -5,7 +5,7 @@ use state::{Playback, Releases, ReleasesState, Session, Sonora};
 use ui::{ActiveTheme as _, Card, Scrollbar, Scroller, Vacancy};
 
 use crate::chrome::Chrome;
-use crate::shared::album_grid::{AlbumGrid, CardGrid};
+use crate::shared::album_grid::{AlbumWall, CardGrid};
 use crate::shared::cells;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::trouble;
@@ -73,8 +73,8 @@ impl ReleasesView {
     }
 
     /// Rows of placeholder cards, laid out the way the grid will be.
-    fn pending(available: Pixels) -> AnyElement {
-        let layout = CardGrid::layout(available);
+    fn pending(available: Pixels, window: &Window) -> AnyElement {
+        let layout = CardGrid::layout(available, window);
         div()
             .flex()
             .flex_wrap()
@@ -128,7 +128,7 @@ impl Render for ReleasesView {
         };
 
         let body = match albums.is_empty() {
-            false => AlbumGrid::new(
+            false => AlbumWall::new(
                 "releases-album",
                 available,
                 albums.iter().cloned().enumerate(),
@@ -139,7 +139,7 @@ impl Render for ReleasesView {
             .into_any_element(),
             true => match self.vacancy(state, cx) {
                 Some(vacancy) => vacancy.into_any_element(),
-                None => Self::pending(available),
+                None => Self::pending(available, window),
             },
         };
 

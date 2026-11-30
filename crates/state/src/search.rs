@@ -1,14 +1,17 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
-use music::{Album, ArtistRef, MusicApi, Playlist, SavedArtist, Track};
+use music::{Album, ArtistRef, MusicApi, Playlist, ReleaseDate, SavedArtist, SearchPart, Track};
+use serde::{Deserialize, Serialize};
+use tokio::task::{AbortHandle, JoinHandle};
 use ui::Sort;
 
-use crate::{Io, Library, Network, Session, SessionEvent, Shelf, join};
+use crate::{Io, Library, Network, Session, SessionEvent, Shelf, Sonora, join};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const LIMIT: usize = 20;
@@ -182,7 +185,7 @@ impl Served {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArtistHit {
     pub name: String,
     pub id: Option<String>,
@@ -190,7 +193,7 @@ pub struct ArtistHit {
     pub saved: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlbumHit {
     pub id: String,
     pub name: String,
@@ -198,11 +201,13 @@ pub struct AlbumHit {
     pub artist_refs: Vec<ArtistRef>,
     pub cover: Option<String>,
     pub year: i32,
-    /// `YYYY-MM-DD`, `YYYY-MM` or `YYYY`, or empty when only `year` (or nothing) is known.
-    pub release_date: String,
+    /// The release date to the precision the provider gave, or none when only `year` (or
+    /// nothing) is known.
+    #[serde(default, deserialize_with = "music::calendar::lenient")]
+    pub release_date: Option<ReleaseDate>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaylistHit {
     pub id: String,
     pub name: String,
@@ -210,9 +215,10 @@ pub struct PlaylistHit {
     pub cover: Option<String>,
 }
 
-#[derive(Clone)]
+/// One result of a search. The search history keeps these too, so it serializes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Hit {
-    Song(Track),
+    Song(Box<Track>),
     Artist(ArtistHit),
     Album(AlbumHit),
     Playlist(PlaylistHit),
@@ -241,10 +247,66 @@ impl Hit {
             Hit::Playlist(_) => Kind::Playlist,
         }
     }
+
+    /// The provider id of what the hit opens. A song or an artist the provider gave no id has
+    /// none, and the search history does not keep such a hit.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Hit::Song(track) => track.id.as_deref(),
+            Hit::Artist(artist) => artist.id.as_deref(),
+            Hit::Album(album) => Some(&album.id),
+            Hit::Playlist(list) => Some(&list.id),
+        }
+    }
+
+    /// Tells one hit from another across answers and in the history, by kind and id, or by
+    /// name when there is no id.
+    pub fn key(&self) -> String {
+        let (kind, name) = match self {
+            Hit::Song(track) => ("song", &track.name),
+            Hit::Artist(artist) => ("artist", &artist.name),
+            Hit::Album(album) => ("album", &album.name),
+            Hit::Playlist(list) => ("playlist", &list.name),
+        };
+        format!("{kind}:{}", self.id().unwrap_or(name))
+    }
+
+    /// Files the hit at the top of the search history of the provider it belongs to. A hit
+    /// without an id is not kept.
+    pub fn remember(&self, cx: &mut App) {
+        let sonora = Sonora::global(cx);
+        let Some(slug) = self
+            .id()
+            .and_then(|id| sonora.session.read(cx).slug_for(id))
+        else {
+            return;
+        };
+        let hit = self.clone();
+        sonora
+            .settings
+            .clone()
+            .update(cx, |settings, cx| settings.remember_pick(slug, hit, cx));
+    }
+
+    /// Drops the hit from the search history.
+    pub fn forget(&self, cx: &mut App) {
+        let key = self.key();
+        Sonora::global(cx)
+            .settings
+            .clone()
+            .update(cx, |settings, cx| settings.forget_pick(&key, cx));
+    }
+
+    /// What the listener chose out of searches on the providers signed in now, newest first.
+    pub fn recent(cx: &App) -> Vec<Hit> {
+        let sonora = Sonora::global(cx);
+        let slugs = sonora.session.read(cx).active_slugs();
+        sonora.settings.read(cx).picks(&slugs)
+    }
 }
 
 /// What the provider answered a search with, before it is ranked against the library.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     pub(crate) tracks: Vec<Track>,
     pub(crate) albums: Vec<Album>,
@@ -293,6 +355,10 @@ pub struct Search {
     catalogs: Vec<(&'static str, Catalog)>,
     portraits: HashMap<String, String>,
     hits: Vec<Found>,
+    /// The hits ranked from the answers that have landed so far, while the rest are still under
+    /// way. Only a search that delivers previews keeps them.
+    preview_hits: Option<Vec<Found>>,
+    preview_columns: bool,
     loading: bool,
     error: Option<String>,
     session: Entity<Session>,
@@ -321,6 +387,13 @@ impl Search {
                 this.catalogs.clear();
                 this.ask(&pending, cx);
             }
+            // an offline run searches the music folders, so a rescan answers anew
+            SessionEvent::LocalChanged if this.session.read(cx).local_only() => {
+                let pending = this.query.clone();
+                this.query.clear();
+                this.catalogs.clear();
+                this.ask(&pending, cx);
+            }
             SessionEvent::Reconnected(_) | SessionEvent::LocalChanged => {}
         })
         .detach();
@@ -334,6 +407,8 @@ impl Search {
             catalogs: Vec::new(),
             portraits: HashMap::new(),
             hits: Vec::new(),
+            preview_hits: None,
+            preview_columns: false,
             loading: false,
             error: None,
             session,
@@ -344,17 +419,25 @@ impl Search {
         }
     }
 
+    /// Delivers early provider results to the full search page's columns.
+    pub fn with_column_previews(mut self) -> Self {
+        self.preview_columns = true;
+        self
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    /// Every signed-in streaming provider, whether the lens hides it or not.
+    /// Every signed-in streaming provider, whether the lens hides it or not. The music folders
+    /// take part only in an offline run, where they are all there is to search.
     pub fn sources(&self, cx: &App) -> Vec<&'static str> {
-        self.session
-            .read(cx)
+        let session = self.session.read(cx);
+        let local = session.local_only();
+        session
             .active_slugs()
             .into_iter()
-            .filter(|slug| *slug != music::tag::LOCAL)
+            .filter(|slug| local || *slug != music::tag::LOCAL)
             .collect()
     }
 
@@ -368,6 +451,19 @@ impl Search {
 
     pub fn hits(&self) -> &[Found] {
         &self.hits
+    }
+
+    /// Gives wide-layout columns their early results, excluding a leading hit already shown above.
+    pub fn column_hits(&self) -> &[Found] {
+        let hits = self.preview_hits.as_deref().unwrap_or(&self.hits);
+        if let Some((first, rest)) = hits.split_first()
+            && self
+                .best()
+                .is_some_and(|best| best.slug == first.slug && same_hit(&first.hit, &best.hit))
+        {
+            return rest;
+        }
+        hits
     }
 
     pub fn of(&self, kind: Kind) -> impl Iterator<Item = &Found> {
@@ -443,6 +539,7 @@ impl Search {
             return;
         }
         self.query = query.clone();
+        self.preview_hits = None;
         self.error = None;
 
         if query.is_empty() {
@@ -469,45 +566,75 @@ impl Search {
 
         let io = self.io.clone();
         let parts = wanted.parts;
+        let preview_columns = self.preview_columns;
+        // the music folders say nothing about the network
+        let online = asking.iter().any(|(slug, _, _)| *slug != music::tag::LOCAL);
         self.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
 
-            let sent: Vec<_> = asking
+            let (preview, mut updates) =
+                tokio::sync::mpsc::unbounded_channel::<(&'static str, SearchPart)>();
+            let sent: Vec<(&'static str, &'static str, Asked)> = asking
                 .into_iter()
                 .map(|(slug, name, client)| {
-                    let songs = parts.songs.then(|| {
-                        let client = client.clone();
-                        let asked = query.clone();
-                        io.spawn(async move { client.search(&asked).await })
-                    });
-                    let albums = parts.albums.then(|| {
-                        let client = client.clone();
-                        let asked = query.clone();
-                        io.spawn(async move { client.search_albums(&asked).await })
-                    });
-                    let playlists = parts.playlists.then(|| {
-                        let client = client.clone();
-                        let asked = query.clone();
-                        io.spawn(async move { client.search_playlists(&asked).await })
-                    });
-                    let artists = parts.artists.then(|| {
-                        let asked = query.clone();
-                        io.spawn(async move { client.search_artists(&asked).await })
-                    });
-                    (slug, name, songs, albums, playlists, artists)
+                    let asked = query.clone();
+                    let request = match parts == Parts::of(None) {
+                        // every kind at once, so a provider that answers them in one request
+                        // costs one round trip, and early parts reach the columns
+                        true => {
+                            let preview = preview.clone();
+                            Asked::Whole(io.spawn(async move {
+                                whole(client, &asked, slug, preview_columns.then_some(preview))
+                                    .await
+                            }))
+                        }
+                        false => Asked::Parts(apart(&io, client, &asked, parts)),
+                    };
+                    (slug, name, request)
                 })
                 .collect();
+            drop(preview);
+            let _abort: Vec<_> = sent
+                .iter()
+                .flat_map(|(_, _, request)| request.aborts())
+                .map(|handle| DropGuard::new(handle, |handle: AbortHandle| handle.abort()))
+                .collect();
+
+            let mut pending: Option<Vec<(&'static str, Catalog)>> = None;
+            while let Some((slug, part)) = updates.recv().await {
+                let current = this.update(cx, |this, cx| {
+                    if this.query != query {
+                        return false;
+                    }
+                    let pending = pending.get_or_insert_with(|| this.catalogs.clone());
+                    let at = match pending.iter().position(|(known, _)| *known == slug) {
+                        Some(at) => at,
+                        None => {
+                            pending.push((slug, Catalog::default()));
+                            pending.len() - 1
+                        }
+                    };
+                    let catalog = &mut pending[at].1;
+                    match part {
+                        SearchPart::Tracks(rows) => catalog.tracks = rows,
+                        SearchPart::Albums(rows) => catalog.albums = rows,
+                        SearchPart::Artists(rows) => catalog.artists = rows,
+                        SearchPart::Playlists(rows) => catalog.playlists = rows,
+                    }
+                    let hits = this.ranked(pending, cx);
+                    this.preview_hits = Some(hits);
+                    cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
+                    return;
+                }
+            }
 
             let mut answered = Vec::new();
-            for (slug, name, songs, albums, playlists, artists) in sent {
-                answered.push((
-                    slug,
-                    name,
-                    awaited(songs).await,
-                    awaited(albums).await,
-                    awaited(playlists).await,
-                    awaited(artists).await,
-                ));
+            for (slug, name, request) in sent {
+                let (songs, albums, playlists, artists) = request.answer().await;
+                answered.push((slug, name, songs, albums, playlists, artists));
             }
 
             this.update(cx, |this, cx| {
@@ -515,6 +642,7 @@ impl Search {
                     return;
                 }
                 this.loading = false;
+                this.preview_hits = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
@@ -540,12 +668,16 @@ impl Search {
                     .collect();
                 let bare = this.catalogs.iter().all(|(_, catalog)| catalog.is_empty());
                 match trouble.first() {
-                    Some(reason) => Network::failed(reason, cx),
+                    Some(reason) if online => Network::failed(reason, cx),
+                    Some(_) => {}
                     None => {
-                        Network::reached(cx);
+                        if online {
+                            Network::reached(cx);
+                        }
                         this.served = Some(wanted);
                     }
                 }
+                trouble.dedup();
                 this.error = (!trouble.is_empty() && bare).then(|| trouble.join(" · "));
                 this.rank(cx);
             })
@@ -642,81 +774,87 @@ impl Search {
             return;
         }
 
-        let found: Vec<Found> = {
-            let held = self.library.read(cx);
-            let state = held.state(Shelf::Streaming);
-            let (tracks, albums, playlists) = (state.tracks(), state.albums(), state.playlists());
-
-            let limit = match self.lens.kind {
-                None => LIMIT,
-                Some(_) => FOCUSED,
-            };
-            let empty = Catalog::default();
-            let mut all: Vec<(Scored, &'static str)> = Vec::new();
-            for slug in self.lanes(cx) {
-                let catalog = self
-                    .catalogs
-                    .iter()
-                    .find(|(known, _)| *known == slug)
-                    .map_or(&empty, |(_, catalog)| catalog);
-                let mine: Vec<Track> = tracks
-                    .iter()
-                    .filter(|track| owns(slug, track.id.as_deref()))
-                    .cloned()
-                    .collect();
-                let sleeves: Vec<Album> = albums
-                    .iter()
-                    .filter(|album| owns(slug, Some(&album.id)))
-                    .cloned()
-                    .collect();
-                let lists: Vec<Playlist> = playlists
-                    .iter()
-                    .filter(|list| owns(slug, Some(&list.id)))
-                    .cloned()
-                    .collect();
-
-                all.extend(
-                    rank(
-                        &mine,
-                        &sleeves,
-                        &lists,
-                        catalog,
-                        &self.portraits,
-                        query,
-                        limit,
-                    )
-                    .into_iter()
-                    .map(|scored| (scored, slug)),
-                );
-            }
-            all.sort_by(|(left, _), (right, _)| {
-                right
-                    .score
-                    .cmp(&left.score)
-                    .then(right.popularity.cmp(&left.popularity))
-            });
-
-            all.into_iter()
-                .map(|(scored, slug)| Found {
-                    slug,
-                    mine: scored.mine,
-                    hit: scored.hit,
-                })
-                .collect()
-        };
+        let found = self.ranked(&self.catalogs, cx);
         self.hits = narrowed(found, &self.lens);
         self.fetch_portraits(cx);
         cx.notify();
     }
+
+    /// Ranks every lane's `catalogs` against what the library holds of that provider, best
+    /// first across the lanes. The music folders rank against the local shelf.
+    fn ranked(&self, catalogs: &[(&'static str, Catalog)], cx: &App) -> Vec<Found> {
+        let query = self.query.trim();
+        let held = self.library.read(cx);
+        let limit = match self.lens.kind {
+            None => LIMIT,
+            Some(_) => FOCUSED,
+        };
+        let empty = Catalog::default();
+        let mut all: Vec<(Scored, &'static str)> = Vec::new();
+        for slug in self.lanes(cx) {
+            let state = match slug == music::tag::LOCAL {
+                true => held.state(Shelf::Local),
+                false => held.state(Shelf::Streaming),
+            };
+            let (tracks, albums, playlists) = (state.tracks(), state.albums(), state.playlists());
+            let catalog = catalogs
+                .iter()
+                .find(|(known, _)| *known == slug)
+                .map_or(&empty, |(_, catalog)| catalog);
+            let mine: Vec<Track> = tracks
+                .iter()
+                .filter(|track| owns(slug, track.id.as_deref()))
+                .cloned()
+                .collect();
+            let sleeves: Vec<Album> = albums
+                .iter()
+                .filter(|album| owns(slug, Some(&album.id)))
+                .cloned()
+                .collect();
+            let lists: Vec<Playlist> = playlists
+                .iter()
+                .filter(|list| owns(slug, Some(&list.id)))
+                .cloned()
+                .collect();
+
+            all.extend(
+                rank(
+                    &[&mine],
+                    &[&sleeves],
+                    &[&lists],
+                    catalog,
+                    &self.portraits,
+                    query,
+                    limit,
+                )
+                .into_iter()
+                .map(|scored| (scored, slug)),
+            );
+        }
+        all.sort_by(|(left, _), (right, _)| {
+            right
+                .score
+                .cmp(&left.score)
+                .then(right.popularity.cmp(&left.popularity))
+        });
+
+        all.into_iter()
+            .map(|(scored, slug)| Found {
+                slug,
+                mine: scored.mine,
+                hit: scored.hit,
+            })
+            .collect()
+    }
 }
 
 /// The hits for `asked`, best first: the provider's `catalog` and what the library holds that
-/// fits, artists drawn from both. The command line ranks with this too, so it finds what the
-/// search page finds.
+/// fits, artists drawn from both. The library comes as one list per shelf. The command line
+/// ranks with this too, so it finds what the search page finds.
 pub(crate) fn rank(
-    library: &[Track],
-    albums: &[Album],
-    playlists: &[Playlist],
+    library: &[&[Track]],
+    albums: &[&[Album]],
+    playlists: &[&[Playlist]],
     catalog: &Catalog,
     portraits: &HashMap<String, String>,
     asked: &str,
@@ -744,11 +882,39 @@ pub(crate) fn rank(
     all
 }
 
+/// The hits of `kind` for `asked` in the local library alone, best first and at most `take` of
+/// them. `sonora play -s --local` and its siblings ask this, so they find what the search page
+/// finds on the local library, with no provider searched.
+pub(crate) fn matching(
+    tracks: &[Track],
+    albums: &[Album],
+    playlists: &[Playlist],
+    asked: &str,
+    kind: Kind,
+    take: usize,
+) -> Vec<Hit> {
+    rank(
+        &[tracks],
+        &[albums],
+        &[playlists],
+        &Catalog::default(),
+        &HashMap::new(),
+        asked,
+        FOCUSED.max(take),
+    )
+    .into_iter()
+    .map(|scored| scored.hit)
+    .filter(|hit| hit.kind() == kind)
+    .take(take)
+    .collect()
+}
+
+/// Whether `id` belongs to the provider `slug`.
 fn owns(slug: &str, id: Option<&str>) -> bool {
     id.and_then(music::tag::slug_of) == Some(slug)
 }
 
-fn songs(library: &[Track], catalog: &[Track], query: &Query, limit: usize) -> Vec<Scored> {
+fn songs(library: &[&[Track]], catalog: &[Track], query: &Query, limit: usize) -> Vec<Scored> {
     let mut scored: Vec<Scored> = Vec::new();
 
     for (track, rank) in sources(library, catalog) {
@@ -769,7 +935,7 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query, limit: usize) -> V
             score,
             popularity: track.popularity,
             mine: rank.is_none(),
-            hit: Hit::Song(track.clone()),
+            hit: Hit::Song(Box::new(track.clone())),
         });
     }
 
@@ -777,13 +943,13 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query, limit: usize) -> V
 }
 
 fn albums_of(
-    albums: &[Album],
-    library: &[Track],
+    albums: &[&[Album]],
+    library: &[&[Track]],
     catalog: &Catalog,
     query: &Query,
     limit: usize,
 ) -> Vec<Scored> {
-    let saved = albums.iter().map(|album| {
+    let saved = albums.iter().copied().flatten().map(|album| {
         (
             &album.id,
             &album.name,
@@ -793,7 +959,7 @@ fn albums_of(
             None,
             0,
             album.year,
-            &album.release_date,
+            album.release_date,
         )
     });
     let total = catalog.albums.len();
@@ -807,7 +973,7 @@ fn albums_of(
             Some(placed(at, total)),
             0,
             album.year,
-            &album.release_date,
+            album.release_date,
         )
     });
     let derived = sources(library, &catalog.tracks).filter_map(|(track, rank)| {
@@ -821,7 +987,7 @@ fn albums_of(
             rank,
             track.popularity,
             0,
-            &track.release_date,
+            track.release_date,
         ))
     });
 
@@ -850,7 +1016,7 @@ fn albums_of(
                 artist_refs: artist_refs.clone(),
                 cover: cover.clone(),
                 year,
-                release_date: release_date.clone(),
+                release_date,
             }),
         });
     }
@@ -859,13 +1025,17 @@ fn albums_of(
 }
 
 fn playlists_of(
-    playlists: &[Playlist],
+    playlists: &[&[Playlist]],
     catalog: &[Playlist],
     query: &Query,
     limit: usize,
 ) -> Vec<Scored> {
     let total = catalog.len();
-    let saved = playlists.iter().map(|playlist| (playlist, None));
+    let saved = playlists
+        .iter()
+        .copied()
+        .flatten()
+        .map(|playlist| (playlist, None));
     let found = catalog
         .iter()
         .enumerate()
@@ -902,10 +1072,12 @@ fn playlists_of(
     capped(scored, limit)
 }
 
+/// The artists that fit `query`. A plain video channel credited on a track or album is never
+/// offered as an artist.
 fn artists(
-    library: &[Track],
+    library: &[&[Track]],
     catalog: &[Track],
-    albums: &[Album],
+    albums: &[&[Album]],
     found: &[SavedArtist],
     portraits: &HashMap<String, String>,
     query: &Query,
@@ -926,7 +1098,11 @@ fn artists(
             .iter_mut()
             .find(|(_, _, current)| match (&current.id, &id) {
                 (Some(current), Some(incoming)) => current == incoming,
-                (None, _) | (_, None) => current.name == *name,
+                // a local artist keeps apart from a streaming one of the same name
+                (Some(known), None) | (None, Some(known)) => {
+                    !music::is_local_id(known) && current.name == *name
+                }
+                (None, None) => current.name == *name,
             }) {
             Some((best, top, current)) => {
                 *best = (*best).max(score);
@@ -949,7 +1125,7 @@ fn artists(
     };
 
     for (track, rank) in sources(library, catalog) {
-        for artist in &track.artist_refs {
+        for artist in track.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(named(&artist.name, query), rank).max(inherited(rank)) else {
                 continue;
             };
@@ -957,8 +1133,8 @@ fn artists(
             record(artist, None, score, track.popularity, mine);
         }
     }
-    for album in albums {
-        for artist in &album.artist_refs {
+    for album in albums.iter().copied().flatten() {
+        for artist in album.artist_refs.iter().filter(|artist| !artist.channel) {
             let Some(score) = favored(named(&artist.name, query), None) else {
                 continue;
             };
@@ -972,6 +1148,7 @@ fn artists(
         let named = ArtistRef {
             name: artist.name.clone(),
             id: Some(artist.id.clone()),
+            channel: false,
         };
         record(&named, artist.cover.as_ref(), score, 0, 0);
     }
@@ -991,17 +1168,22 @@ fn artists(
 }
 
 fn sources<'a>(
-    library: &'a [Track],
+    library: &'a [&'a [Track]],
     catalog: &'a [Track],
 ) -> impl Iterator<Item = (&'a Track, Option<u32>)> {
     let total = catalog.len();
 
-    library.iter().map(|track| (track, None)).chain(
-        catalog
-            .iter()
-            .enumerate()
-            .map(move |(at, track)| (track, Some(placed(at, total)))),
-    )
+    library
+        .iter()
+        .copied()
+        .flatten()
+        .map(|track| (track, None))
+        .chain(
+            catalog
+                .iter()
+                .enumerate()
+                .map(move |(at, track)| (track, Some(placed(at, total)))),
+        )
 }
 
 fn placed(at: usize, total: usize) -> u32 {
@@ -1056,11 +1238,14 @@ fn salvaged<T>(
     }
 }
 
-fn kept(library: &[Track], track: &Track) -> bool {
-    track
-        .id
-        .as_ref()
-        .is_some_and(|id| library.iter().any(|kept| kept.id.as_ref() == Some(id)))
+fn kept(library: &[&[Track]], track: &Track) -> bool {
+    track.id.as_ref().is_some_and(|id| {
+        library
+            .iter()
+            .copied()
+            .flatten()
+            .any(|kept| kept.id.as_ref() == Some(id))
+    })
 }
 
 fn score(value: &str, term: &str) -> u32 {
@@ -1153,8 +1338,8 @@ fn measure(hit: &Hit, axis: Axis) -> Option<Measure> {
         (Axis::Artist, Hit::Playlist(list)) => text(&list.owner),
         (Axis::Duration, Hit::Song(track)) => (!track.duration.is_zero())
             .then_some(Measure::Number(track.duration.as_millis() as u64)),
-        (Axis::Released, Hit::Song(track)) => day_of(&track.release_date).map(Measure::Number),
-        (Axis::Released, Hit::Album(album)) => day_of(&album.release_date)
+        (Axis::Released, Hit::Song(track)) => day_of(track.release_date).map(Measure::Number),
+        (Axis::Released, Hit::Album(album)) => day_of(album.release_date)
             .or_else(|| (album.year > 0).then(|| album.year as u64 * 10_000))
             .map(Measure::Number),
         (Axis::Duration | Axis::Released, _) => None,
@@ -1164,22 +1349,123 @@ fn measure(hit: &Hit, axis: Axis) -> Option<Measure> {
 /// A release date as one number that orders by day: `YYYYMMDD`, where an unknown month or
 /// day counts as zero. A year or a month so sorts just before the days inside it, and a date
 /// without a readable year has no value.
-fn day_of(date: &str) -> Option<u64> {
-    let mut parts = date.trim().get(..10).unwrap_or(date.trim()).split('-');
-    let year: u64 = parts.next()?.parse().ok().filter(|year| *year > 0)?;
-    let mut next = || {
-        parts
-            .next()
-            .and_then(|part| part.parse::<u64>().ok())
-            .unwrap_or(0)
+fn day_of(date: Option<ReleaseDate>) -> Option<u64> {
+    let (year, month, day) = date?.parts();
+    let month = month.unwrap_or(0) as u64;
+    let day = day.unwrap_or(0) as u64;
+    Some(year as u64 * 10_000 + month * 100 + day)
+}
+
+/// Whether two hits open the same thing, by kind and id, or by name when there is no id.
+fn same_hit(left: &Hit, right: &Hit) -> bool {
+    left.key() == right.key()
+}
+
+/// The four parts of one provider's answer, each its rows or why it failed.
+type Answer = (
+    Result<Vec<Track>>,
+    Result<Vec<Album>>,
+    Result<Vec<Playlist>>,
+    Result<Vec<SavedArtist>>,
+);
+
+/// The search calls one lens started, a part left out where the lens did not ask for it.
+type Pending = (
+    Option<JoinHandle<Result<Vec<Track>>>>,
+    Option<JoinHandle<Result<Vec<Album>>>>,
+    Option<JoinHandle<Result<Vec<Playlist>>>>,
+    Option<JoinHandle<Result<Vec<SavedArtist>>>>,
+);
+
+/// One provider's search in flight: every kind in one call, or only the parts a lens asked for.
+enum Asked {
+    Whole(JoinHandle<music::Found>),
+    Parts(Pending),
+}
+
+impl Asked {
+    /// The handles that stop the requests when the search is dropped.
+    fn aborts(&self) -> Vec<AbortHandle> {
+        match self {
+            Asked::Whole(handle) => vec![handle.abort_handle()],
+            Asked::Parts((songs, albums, playlists, artists)) => [
+                songs.as_ref().map(JoinHandle::abort_handle),
+                albums.as_ref().map(JoinHandle::abort_handle),
+                playlists.as_ref().map(JoinHandle::abort_handle),
+                artists.as_ref().map(JoinHandle::abort_handle),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
+
+    /// Waits for every part. A part the lens did not ask for answers with no rows.
+    async fn answer(self) -> Answer {
+        match self {
+            Asked::Whole(handle) => {
+                let found = handle
+                    .await
+                    .unwrap_or_else(|error| music::Found::failed(error.into()));
+                (found.tracks, found.albums, found.playlists, found.artists)
+            }
+            Asked::Parts((songs, albums, playlists, artists)) => (
+                awaited(songs).await,
+                awaited(albums).await,
+                awaited(playlists).await,
+                awaited(artists).await,
+            ),
+        }
+    }
+}
+
+/// Asks `client` for every kind at once. With a `preview` channel, each part that lands early
+/// is passed on under `slug` before the whole answer is in.
+async fn whole(
+    client: Arc<dyn MusicApi>,
+    asked: &str,
+    slug: &'static str,
+    preview: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, SearchPart)>>,
+) -> music::Found {
+    let Some(shared) = preview else {
+        return client.search_all(asked).await;
     };
-    let month = next().min(12);
-    let day = next().min(31);
-    Some(year * 10_000 + month * 100 + day)
+    let (sender, mut parts) = tokio::sync::mpsc::channel(4);
+    let forward = async move {
+        while let Some(part) = parts.recv().await {
+            shared.send((slug, part)).ok();
+        }
+    };
+    let (found, ()) = futures::join!(client.search_with_preview(asked, sender), forward);
+    found
+}
+
+/// Starts only the search calls `parts` asks for.
+fn apart(io: &Io, client: Arc<dyn MusicApi>, asked: &str, parts: Parts) -> Pending {
+    let songs = parts.songs.then(|| {
+        let client = client.clone();
+        let asked = asked.to_owned();
+        io.spawn(async move { client.search(&asked).await })
+    });
+    let albums = parts.albums.then(|| {
+        let client = client.clone();
+        let asked = asked.to_owned();
+        io.spawn(async move { client.search_albums(&asked).await })
+    });
+    let playlists = parts.playlists.then(|| {
+        let client = client.clone();
+        let asked = asked.to_owned();
+        io.spawn(async move { client.search_playlists(&asked).await })
+    });
+    let artists = parts.artists.then(|| {
+        let asked = asked.to_owned();
+        io.spawn(async move { client.search_artists(&asked).await })
+    });
+    (songs, albums, playlists, artists)
 }
 
 /// The rows a search part answered with, or none for a part the lens did not ask for.
-async fn awaited<T>(handle: Option<tokio::task::JoinHandle<Result<Vec<T>>>>) -> Result<Vec<T>> {
+async fn awaited<T>(handle: Option<JoinHandle<Result<Vec<T>>>>) -> Result<Vec<T>> {
     match handle {
         Some(handle) => join(handle).await,
         None => Ok(Vec::new()),
@@ -1260,8 +1546,8 @@ mod tests {
         };
 
         super::rank(
-            library,
-            albums,
+            &[library],
+            &[albums],
             &[],
             &catalog,
             &HashMap::new(),
@@ -1284,6 +1570,7 @@ mod tests {
                 .map(|name| ArtistRef {
                     name: name.to_owned(),
                     id: None,
+                    channel: false,
                 })
                 .collect(),
             album: album.to_owned(),
@@ -1440,7 +1727,7 @@ mod tests {
 
         let portraits = HashMap::from([("artist-one".to_owned(), "https://portrait".to_owned())]);
         let hits = super::rank(
-            &[portrait],
+            &[&[portrait]],
             &[],
             &[],
             &Catalog::default(),
@@ -1488,7 +1775,7 @@ mod tests {
             ..Catalog::default()
         };
         let scored = super::rank(
-            &[rhapsody()],
+            &[&[rhapsody()]],
             &[],
             &[],
             &catalog,
@@ -1515,10 +1802,10 @@ mod tests {
     }
 
     fn timed(name: &str, seconds: u64) -> Hit {
-        Hit::Song(Track {
+        Hit::Song(Box::new(Track {
             duration: Duration::from_secs(seconds),
             ..track(name, "Band", "Record")
-        })
+        }))
     }
 
     fn record(name: &str) -> Hit {
@@ -1529,15 +1816,15 @@ mod tests {
             artist_refs: Vec::new(),
             cover: None,
             year: 2001,
-            release_date: "2001".to_owned(),
+            release_date: ReleaseDate::parse("2001"),
         })
     }
 
     fn released(name: &str, date: &str) -> Hit {
-        Hit::Song(Track {
-            release_date: date.to_owned(),
+        Hit::Song(Box::new(Track {
+            release_date: ReleaseDate::parse(date),
             ..track(name, "Band", "Record")
-        })
+        }))
     }
 
     fn pressed(name: &str, year: i32, date: &str) -> Hit {
@@ -1548,7 +1835,7 @@ mod tests {
             artist_refs: Vec::new(),
             cover: None,
             year,
-            release_date: date.to_owned(),
+            release_date: ReleaseDate::parse(date),
         })
     }
 
@@ -1777,5 +2064,62 @@ mod tests {
         song.artist_refs[0].id = Some("youtube-video:UCx".to_owned());
         let hits = artist_hits(&[song], &[boiler_room()]);
         assert_eq!(hits.len(), 1);
+    }
+
+    fn local_album(id: &str, name: &str, artists: &str) -> Album {
+        Album {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            artists: artists.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_matching_finds_a_song_of_its_kind() {
+        let library = [rhapsody()];
+        let hits = matching(&library, &[], &[], "rhapsody", Kind::Song, 1);
+        assert_eq!(titles(&hits), vec!["Bohemian Rhapsody"]);
+    }
+
+    #[test]
+    fn local_matching_finds_an_album_of_its_kind() {
+        let albums = [local_album("album-a", "A Night at the Opera", "Queen")];
+        let hits = matching(&[], &albums, &[], "night opera", Kind::Album, 1);
+        assert_eq!(count(&hits, Kind::Album), 1);
+        assert!(matches!(&hits[0], Hit::Album(album) if album.id == "album-a"));
+    }
+
+    #[test]
+    fn local_matching_finds_an_artist_of_its_kind() {
+        let library = [rhapsody()];
+        let hits = matching(&library, &[], &[], "queen", Kind::Artist, 1);
+        assert!(matches!(&hits[0], Hit::Artist(artist) if artist.name == "Queen"));
+    }
+
+    #[test]
+    fn local_matching_leaves_out_other_kinds() {
+        let library = [rhapsody()];
+        let hits = matching(&library, &[], &[], "queen", Kind::Album, 20);
+        assert!(hits.iter().all(|hit| hit.kind() == Kind::Album));
+    }
+
+    #[test]
+    fn local_matching_takes_at_most_the_asked_number() {
+        let library = [
+            track("Night Train", "Echo", "One"),
+            track("Night Owl", "Echo", "Two"),
+        ];
+        let hits = matching(&library, &[], &[], "night", Kind::Song, 1);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn local_matching_is_empty_when_nothing_fits() {
+        let library = [rhapsody()];
+        let albums = [local_album("album-a", "A Night at the Opera", "Queen")];
+        assert!(matching(&library, &albums, &[], "zzzz", Kind::Song, 20).is_empty());
+        assert!(matching(&library, &albums, &[], "zzzz", Kind::Album, 20).is_empty());
+        assert!(matching(&library, &albums, &[], "zzzz", Kind::Artist, 20).is_empty());
     }
 }

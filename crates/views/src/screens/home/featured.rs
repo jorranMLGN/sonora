@@ -42,16 +42,18 @@ pub(crate) fn hero(
             PageHero::new("home-featured", album.name.clone())
                 .cover(cover(featured, discover))
                 .eyebrow(t!("home-featured-release", provider = provider))
-                .meta(
-                    HeroMetaStrip::new()
-                        .item(cells::artist_links(
-                            "home-featured-artists",
-                            album.artist_refs.clone(),
-                            album.artists.clone(),
-                            theme.muted_foreground,
-                        ))
-                        .text(release_date_label(&album.release_date)),
-                )
+                .meta({
+                    let strip = HeroMetaStrip::new().item(cells::artist_links(
+                        "home-featured-artists",
+                        album.artist_refs.clone(),
+                        album.artists.clone(),
+                        theme.muted_foreground,
+                    ));
+                    match album.release_date {
+                        Some(date) => strip.text(release_date_label(date)),
+                        None => strip,
+                    }
+                })
                 .actions(
                     div()
                         .flex()

@@ -55,7 +55,7 @@ pub(super) fn spectrum_sliders() -> std::collections::HashMap<(SpectrumPlace, Kn
 impl SettingsView {
     /// The waveform drawn along the seek bars, and where.
     pub(super) fn waveform_group(&self, cx: &App) -> Group {
-        Group::new("settings-group-waveform", "icons/music.svg")
+        Group::new("settings-group-waveform")
             .rows([Slot::Waveform])
             .rows(self.waveform_slots(cx))
     }
@@ -67,7 +67,7 @@ impl SettingsView {
         // offered where Cisco ships a decoder, and shown wherever one is installed
         let codec =
             self.codec.read(cx).supported() || self.codec.read(cx).state() == CodecState::Ready;
-        Group::new("settings-video", "icons/video.svg")
+        Group::new("settings-video")
             .rows([Slot::Canvas, Slot::Video])
             .rows(
                 video
@@ -84,7 +84,7 @@ impl SettingsView {
             SpectrumPlace::App => "settings-group-spectrum-app",
             SpectrumPlace::Mini => "settings-group-spectrum-mini",
         };
-        let group = Group::new(title, "icons/music-2.svg").rows(self.spectrum_slots(place, cx));
+        let group = Group::new(title).rows(self.spectrum_slots(place, cx));
         match place {
             SpectrumPlace::App => group,
             SpectrumPlace::Mini => {
@@ -390,6 +390,9 @@ impl SettingsView {
                 slots.push(row(Knob::StripHeight));
             }
             slots.push(row(Knob::Fullscreen));
+            if spectrum.in_fullscreen {
+                slots.push(Slot::VisualizerScreens);
+            }
         }
         slots.extend([row(Knob::Intensity), row(Knob::Color), row(Knob::Gradient)]);
         if matches!(
@@ -419,6 +422,7 @@ impl SettingsView {
                                 this.spectrum(place, cx, |profile| profile.set_style(style));
                             }))
                     }))
+                    .name(i18n::lookup(title, None))
                     .into_any_element()
             }
             Knob::Color => self.spectrum_color(place, knob, Some(profile.color()), false, cx),
@@ -454,9 +458,15 @@ impl SettingsView {
             | Knob::StripHeight => self.spectrum_slider(place, knob, &spectrum, cx),
         };
 
-        Row::new(i18n::lookup(title, None), control)
-            .detail(i18n::lookup(detail, None))
-            .into_any_element()
+        // Soloist's sound never passes through Sonora, so while it plays Spotify the spectrum
+        // follows local files only, which the style row says.
+        let warning = (knob == Knob::Style).then(|| self.local_only(cx)).flatten();
+        let row = Row::new(i18n::lookup(title, None), control).detail(i18n::lookup(detail, None));
+        match warning {
+            Some(warning) => row.warning(warning),
+            None => row,
+        }
+        .into_any_element()
     }
 
     /// A colour picker with a swatch of what it resolves to. The fade picker also offers none.

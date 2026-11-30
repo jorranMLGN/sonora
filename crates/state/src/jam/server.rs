@@ -898,7 +898,7 @@ fn strike(shared: &Shared, peer: IpAddr) {
         Ok(limits) => limits,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let entry = limits.entry(peer).or_insert((0, Instant::now()));
+    let entry = limits.entry(peer).or_insert_with(|| (0, Instant::now()));
     if entry.1.elapsed() >= WINDOW {
         *entry = (0, Instant::now());
     }

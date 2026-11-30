@@ -27,14 +27,28 @@ impl LibraryTab {
             Self::Playlists => "nav-playlists",
         }
     }
+
+    /// The glyph of what the tab lists, the same one a pin of that kind falls back to.
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Songs => ui::PinKind::Song.icon(),
+            Self::Albums => ui::PinKind::Album.icon(),
+            Self::Playlists => ui::PinKind::Playlist.icon(),
+            Self::Artists => ui::PinKind::Artist.icon(),
+        }
+    }
 }
 
+/// A row the sidebar can hide from Settings. Every signed-in provider has a library row of its
+/// own. Settings always sits in the account menu, so its row is optional and stays out of the
+/// sidebar until asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavEntry {
     Home,
     Search,
     Releases,
     History,
+    Settings,
     Library(&'static str),
     Pins,
 }
@@ -42,7 +56,13 @@ pub enum NavEntry {
 impl NavEntry {
     /// One library entry per signed-in provider, in provider order, with the pins last.
     pub fn entries(slugs: &[&'static str]) -> Vec<Self> {
-        let mut entries = vec![Self::Home, Self::Search, Self::Releases, Self::History];
+        let mut entries = vec![
+            Self::Home,
+            Self::Search,
+            Self::Releases,
+            Self::History,
+            Self::Settings,
+        ];
         entries.extend(slugs.iter().copied().map(Self::Library));
         entries.push(Self::Pins);
         entries
@@ -54,6 +74,7 @@ impl NavEntry {
             Self::Search => "search",
             Self::Releases => "releases",
             Self::History => "history",
+            Self::Settings => "settings",
             Self::Library(slug) => slug,
             Self::Pins => "sidebar-pins",
         }
@@ -65,10 +86,17 @@ impl NavEntry {
             Self::Search => "nav-search",
             Self::Releases => "nav-releases",
             Self::History => "nav-history",
+            Self::Settings => "nav-settings",
             Self::Library(slug) if slug == LOCAL => "nav-local",
             Self::Library(_) => "nav-library",
             Self::Pins => "nav-pinned",
         }
+    }
+
+    /// Whether the row stays out of the sidebar until the listener adds it, rather than showing
+    /// until hidden.
+    pub fn optional(self) -> bool {
+        matches!(self, Self::Settings)
     }
 }
 
@@ -122,6 +150,7 @@ impl Screen {
         }
     }
 
+    /// The screen a stored id names, with or without the provider slug in front of it.
     pub fn from_id(id: &str) -> Option<Self> {
         let name = music::tag::split(id).map_or(id, |(_, name)| name);
         Self::ALL.into_iter().find(|screen| screen.id() == name)
@@ -182,8 +211,8 @@ pub fn startup(stored: &str, remembered: &str, slugs: &[&'static str]) -> Destin
         .destination(slug)
 }
 
-/// One page of settings. The first twelve are sections of the six tabs, each tab showing its sections
-/// one after another on one scrolling page, and the last two are drill-ins that open from a row
+/// One page of settings. The first thirteen are sections of the six tabs, each tab showing its sections
+/// one after another on one scrolling page, and the last three are drill-ins that open from a row
 /// on their parent page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -199,13 +228,15 @@ pub enum SettingsPage {
     Discord,
     Scrobbling,
     About,
+    Keybinds,
     LyricsSources,
     MusicFolders,
+    Accounts,
 }
 
 impl SettingsPage {
     /// Every page, the sections first and the drill-ins after them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Providers,
         Self::General,
         Self::Appearance,
@@ -218,8 +249,10 @@ impl SettingsPage {
         Self::Discord,
         Self::Scrobbling,
         Self::About,
+        Self::Keybinds,
         Self::LyricsSources,
         Self::MusicFolders,
+        Self::Accounts,
     ];
 
     pub fn id(self) -> &'static str {
@@ -236,8 +269,10 @@ impl SettingsPage {
             Self::Discord => "discord",
             Self::Scrobbling => "scrobbling",
             Self::About => "about",
+            Self::Keybinds => "keybinds",
             Self::LyricsSources => "lyrics-sources",
             Self::MusicFolders => "music-folders",
+            Self::Accounts => "accounts",
         }
     }
 
@@ -256,8 +291,10 @@ impl SettingsPage {
             Self::Discord => "settings-page-discord",
             Self::Scrobbling => "settings-page-scrobbling",
             Self::About => "settings-page-about",
-            Self::LyricsSources => "settings-page-lyrics-sources",
-            Self::MusicFolders => "settings-page-music-folders",
+            Self::Keybinds => "settings-page-keybinds",
+            Self::LyricsSources => "settings-lyrics-sources",
+            Self::MusicFolders => "settings-music-folders",
+            Self::Accounts => "settings-accounts",
         }
     }
 
@@ -265,7 +302,7 @@ impl SettingsPage {
     pub fn parent(self) -> Option<Self> {
         match self {
             Self::LyricsSources => Some(Self::Lyrics),
-            Self::MusicFolders => Some(Self::Providers),
+            Self::MusicFolders | Self::Accounts => Some(Self::Providers),
             _ => None,
         }
     }
@@ -277,12 +314,14 @@ impl SettingsPage {
     /// The tab the page shows in. A drill-in belongs to its parent's tab.
     pub fn tab(self) -> SettingsTab {
         match self {
-            Self::General | Self::About => SettingsTab::General,
-            Self::Providers | Self::MusicFolders => SettingsTab::Providers,
+            Self::Providers | Self::MusicFolders | Self::Accounts | Self::General | Self::About => {
+                SettingsTab::General
+            }
             Self::Appearance | Self::PlayerBar | Self::NowPlaying => SettingsTab::Appearance,
             Self::Lyrics | Self::LyricsSources => SettingsTab::Lyrics,
             Self::Playback | Self::Sound | Self::Storage => SettingsTab::Playback,
             Self::Discord | Self::Scrobbling => SettingsTab::Integrations,
+            Self::Keybinds => SettingsTab::Keybinds,
         }
     }
 }
@@ -292,32 +331,32 @@ impl SettingsPage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
-    Providers,
     Appearance,
     Lyrics,
     Playback,
     Integrations,
+    Keybinds,
 }
 
 impl SettingsTab {
     /// Every tab, in the order the header shows them.
     pub const ALL: [Self; 6] = [
         Self::General,
-        Self::Providers,
         Self::Appearance,
         Self::Lyrics,
         Self::Playback,
         Self::Integrations,
+        Self::Keybinds,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::General => "general",
-            Self::Providers => "providers",
             Self::Appearance => "appearance",
             Self::Lyrics => "lyrics",
             Self::Playback => "playback",
             Self::Integrations => "integrations",
+            Self::Keybinds => "keybinds",
         }
     }
 
@@ -325,11 +364,11 @@ impl SettingsTab {
     pub fn key(self) -> &'static str {
         match self {
             Self::General => "settings-page-general",
-            Self::Providers => "settings-page-providers",
             Self::Appearance => "settings-page-appearance",
             Self::Lyrics => "settings-page-lyrics",
             Self::Playback => "settings-page-playback",
             Self::Integrations => "settings-tab-integrations",
+            Self::Keybinds => "settings-page-keybinds",
         }
     }
 
@@ -337,19 +376,22 @@ impl SettingsTab {
     pub fn icon(self) -> &'static str {
         match self {
             Self::General => "icons/settings.svg",
-            Self::Providers => "icons/user-round.svg",
             Self::Appearance => "icons/palette.svg",
             Self::Lyrics => "icons/mic-vocal.svg",
             Self::Playback => "icons/play.svg",
             Self::Integrations => "icons/link.svg",
+            Self::Keybinds => "icons/keyboard.svg",
         }
     }
 
     /// The pages the tab shows, top to bottom. The first is the one the tab opens on.
     pub fn sections(self) -> &'static [SettingsPage] {
         match self {
-            Self::General => &[SettingsPage::General, SettingsPage::About],
-            Self::Providers => &[SettingsPage::Providers],
+            Self::General => &[
+                SettingsPage::Providers,
+                SettingsPage::General,
+                SettingsPage::About,
+            ],
             Self::Appearance => &[
                 SettingsPage::Appearance,
                 SettingsPage::PlayerBar,
@@ -362,6 +404,7 @@ impl SettingsTab {
                 SettingsPage::Storage,
             ],
             Self::Integrations => &[SettingsPage::Discord, SettingsPage::Scrobbling],
+            Self::Keybinds => &[SettingsPage::Keybinds],
         }
     }
 
@@ -399,16 +442,25 @@ impl From<&ui::Pin> for Destination {
             ui::PinKind::Artist => Destination::Artist(id),
             ui::PinKind::Playlist => Destination::Playlist(id),
             ui::PinKind::Song => Destination::Song(id),
+            // Liked Songs is a pin only Spotify hands out, unless its id names another provider.
+            ui::PinKind::Liked => {
+                let slug = music::tag::slug_of(&pin.id)
+                    .and_then(|slug| music::tag::SLUGS.into_iter().find(|known| *known == slug))
+                    .unwrap_or(music::tag::SLUGS[0]);
+                Destination::Library(slug, LibraryTab::Songs)
+            }
         }
     }
 }
 
 impl Destination {
+    /// Whether the sidebar row leading to `self` is lit while `other` is open. Every settings page
+    /// lights the one Settings row, every tab of a provider's library lights that provider's row,
+    /// and every other row is lit only on its own page.
     pub fn same_section(&self, other: &Destination) -> bool {
         match (self, other) {
             (Destination::Library(here, _), Destination::Library(there, _)) => here == there,
-            _ if self.in_settings() && other.in_settings() => true,
-            _ => self == other,
+            _ => (self.in_settings() && other.in_settings()) || self == other,
         }
     }
 

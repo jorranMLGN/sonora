@@ -887,7 +887,7 @@ impl Jam {
             return;
         };
 
-        let origin = crate::Origin::playlist(pack.clone()).named(name.clone());
+        let origin = crate::Origin::playlist(pack).named(name.clone());
         self.playback.update(cx, |this, cx| match next {
             true => this.enqueue_collection(origin, crate::QueuePlacement::Next, cx),
             false => this.enqueue_collection(origin, crate::QueuePlacement::End, cx),

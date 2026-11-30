@@ -2,14 +2,13 @@ mod albums;
 mod artists;
 mod playlists;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::chrome::tools::{self, Sliders};
 use crate::chrome::{Chrome, Searchable, Toolbar, Tooled};
-use crate::shared::confirm::{Confirm, Kind};
-use crate::shared::menus::{ItemMenu, new_playlist_menu};
+use crate::shared::menus::{ItemMenu, liked_menu, new_playlist_menu};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 
 use gpui::accesskit::Role;
@@ -19,23 +18,24 @@ use gpui::{
     ScrollHandle, SharedString, WeakEntity, Window, div, point, px, relative,
 };
 use i18n::t;
-use music::{Shape, Track};
+use music::{Arrival, Shape, Track};
 use router::{Destination, LibraryTab, navigate};
 use state::{
     Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Network, Origin,
     Playback, Scan, Shelf, Sonora,
 };
 use ui::{
-    ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Mode, Pinnable, Popovers, Popup,
-    Scrollbar, Scroller, Sort, SortAxis, TableDelegate, TableEvent, TableSource, TableState, Text,
-    Vacancy, Viewport, heading, quantize, runtime, scrolled, snapped, table,
+    ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Mode, Pin, Pinnable, Popovers,
+    Popup, Scrollbar, Scroller, Sort, SortAxis, TableDelegate, TableEvent, TableSource, TableState,
+    Text, Vacancy, Viewport, heading, runtime, scrolled, snapped, table,
 };
 
-use crate::shared::album_grid::{AlbumGrid, CardGrid};
+use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
+use crate::shared::blend::Joined;
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::pins::Pinned as _;
 use crate::shared::tracks::{
-    self, LIBRARY_COLUMNS, PlaybackStatus, TrackField, TrackSource, Tracks, playback_status,
+    self, PlaybackStatus, SONGS_COLUMNS, TrackField, TrackSource, Tracks, playback_status,
 };
 use crate::shared::{cards, cells, local, page, trouble};
 use albums::{AlbumField, AlbumSource};
@@ -69,6 +69,8 @@ const RECENT: Sort = Sort::Descending;
 #[derive(Clone)]
 enum LibraryMenu {
     Background,
+    /// The hero of the songs page while it lists only the liked songs.
+    Liked,
     Track(Box<Track>),
 }
 
@@ -140,10 +142,10 @@ impl Section {
     fn glyph(self, shape: Shape) -> &'static str {
         match (self, shape) {
             (Section::Songs, Shape::Saved) => "icons/heart.svg",
-            (Section::Songs, Shape::Catalog(_)) => "icons/music.svg",
-            (Section::Albums, _) => "icons/disc-3.svg",
-            (Section::Playlists, _) => "icons/list-music.svg",
-            (Section::Artists, _) => "icons/user-round.svg",
+            (Section::Songs, Shape::Catalog(_)) => LibraryTab::Songs.icon(),
+            (Section::Albums, _) => LibraryTab::Albums.icon(),
+            (Section::Playlists, _) => LibraryTab::Playlists.icon(),
+            (Section::Artists, _) => LibraryTab::Artists.icon(),
         }
     }
 
@@ -157,6 +159,8 @@ impl Section {
     }
 }
 
+/// The queue origin of a song played from a provider's library: its favorites, or the local
+/// files on the local shelf.
 fn origin(shelf: Shelf, slug: &str) -> Origin {
     match shelf.local() {
         true => Origin::local(),
@@ -164,18 +168,44 @@ fn origin(shelf: Shelf, slug: &str) -> Origin {
     }
 }
 
+/// The songs of one provider's shelf.
 struct ShelfTracks {
     library: Entity<Library>,
     shelf: Shelf,
 }
 
 impl Tracks for ShelfTracks {
-    fn tracks<'a>(&self, cx: &'a App) -> &'a [Track] {
-        self.library.read(cx).state(self.shelf).tracks()
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        Joined::from(self.library.read(cx).state(self.shelf).tracks())
     }
 
     fn is_loading(&self, cx: &App) -> bool {
         loading(&self.library, self.shelf, Section::Songs, cx)
+    }
+
+    /// The order the shelf's provider lists its songs in, when it has one.
+    fn arrival(&self, cx: &App) -> Option<Arrival> {
+        Sonora::global(cx)
+            .session
+            .read(cx)
+            .capabilities_of(self.shelf)
+            .song_arrival
+    }
+
+    /// A streaming song shows no date when its provider dates none of its songs, even once a
+    /// like made here stamped it with today's. Local files always show theirs.
+    fn added_at(&self, track: &Track, cx: &App) -> Option<i64> {
+        let undated = !self.shelf.local()
+            && Sonora::global(cx)
+                .session
+                .read(cx)
+                .capabilities_of(self.shelf)
+                .song_arrival
+                .is_some();
+        match undated {
+            true => None,
+            false => track.added_at,
+        }
     }
 }
 
@@ -184,6 +214,8 @@ fn loading(library: &Entity<Library>, shelf: Shelf, section: Section, cx: &App) 
     library.read(cx).waiting(shelf, section.part(), cx)
 }
 
+/// The four pages of one provider's library. Every signed-in provider, and the local files, has
+/// its own, named by `slug`.
 pub struct LibraryView {
     slug: &'static str,
     shelf: Shelf,
@@ -201,6 +233,8 @@ pub struct LibraryView {
     card_heading: Pixels,
     card_rows: Rc<[DeckRow]>,
     cards_dirty: bool,
+    /// The album cards drawn as views of their own, shared with the deck that draws them.
+    album_tiles: Rc<RefCell<AlbumTiles>>,
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
@@ -223,7 +257,7 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let shelf = Shelf::Of(slug);
-        let width = cells::content_width(window, Pixels::ZERO, cx);
+        let width = page::bleed_width(window, cx);
         let settings = Sonora::global(cx).settings.clone();
         let stored = |section: Section, cx: &App| {
             let key = section.key(slug);
@@ -246,7 +280,7 @@ impl LibraryView {
             crate::shared::tracks::follow_downloads(cx);
             let from = origin(shelf, slug);
             let source = TrackSource::new(
-                LIBRARY_COLUMNS,
+                SONGS_COLUMNS,
                 ShelfTracks {
                     library: library.clone(),
                     shelf,
@@ -257,7 +291,6 @@ impl LibraryView {
             )
             .from(move |_| Some(from.clone()))
             .with_liked(library.clone())
-            .starrable(shelf)
             .shelved(shelf)
             .table(cx.weak_entity());
             let mut delegate = TableDelegate::new(source, width, cx)
@@ -362,7 +395,7 @@ impl LibraryView {
                 let table = this.tracks().clone();
                 page::play_or_toggle(&table, &this.playback, *display, cx)
             }
-            // on a saved shelf the list is the favorites, so removing a row unstars it
+            // on a saved shelf the list is the favorites, so removing one of its rows unstars it
             TableEvent::Removed => {
                 if this.shape(cx) == Shape::Saved {
                     tracks::drop_picked(&this.songs, cx);
@@ -429,6 +462,7 @@ impl LibraryView {
             card_heading: Pixels::ZERO,
             card_rows: Rc::from([]),
             cards_dirty: true,
+            album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             card_scrollbar,
             scrollbar,
             songs,
@@ -479,8 +513,15 @@ impl LibraryView {
         &self.songs
     }
 
+    /// The shape of the page's shelf, which picks the words and glyph of an empty page.
     fn shape(&self, cx: &App) -> Shape {
         self.library.read(cx).shape(self.shelf)
+    }
+
+    /// Whether the songs are the provider's favorites, which is when the page calls itself
+    /// Liked Songs.
+    fn liked_only(&self, cx: &App) -> bool {
+        !self.shelf.local() && self.shape(cx) == Shape::Saved
     }
 
     fn persist(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -524,11 +565,10 @@ impl LibraryView {
                 found = found
             ),
         };
-        let shape = self.library.read(cx).shape(self.shelf);
         Some(
             Vacancy::new(caption)
                 .spoken("library-scanning")
-                .icon(self.section.glyph(shape)),
+                .icon(self.section.glyph(self.shape(cx))),
         )
     }
 
@@ -539,47 +579,39 @@ impl LibraryView {
         if loading(&self.library, self.shelf, self.section, cx) {
             return None;
         }
-        // Offline mode lists only what was downloaded, and with nothing there it says why.
-        if Network::downloads_only(self.shelf, cx) {
-            let table = self.table(self.section);
-            return match (table.row_count(cx), table.filtering(cx)) {
-                (0, false) => Some(trouble::offline()),
-                (0, true) => {
-                    Some(Vacancy::new(t!("library-no-matches")).spoken("library-no-matches"))
-                }
-                _ => None,
-            };
-        }
-        if loading(&self.library, self.shelf, self.section, cx) {
+        let table = self.table(self.section);
+        if table.row_count(cx) > 0 {
             return None;
         }
-        let table = self.table(self.section);
+        if table.filtering(cx) {
+            return Some(Vacancy::new(t!("library-no-matches")).spoken("library-no-matches"));
+        }
+        // Offline mode lists only what was downloaded, and with nothing there it says why.
+        if Network::downloads_only(self.shelf, cx) {
+            return Some(trouble::offline());
+        }
         let library = self.library.read(cx);
         match library.state(self.shelf) {
             LibraryState::Loading => return None,
             LibraryState::Failed(reason) => {
                 return Some(self.lost("library-lost", t!("library-not-loaded"), reason, cx));
             }
-            _ if table.row_count(cx) > 0 => return None,
             _ => {}
         }
 
         let problem = library.part_problem(self.shelf, self.section.part());
-        let shape = library.shape(self.shelf);
+        let shape = self.shape(cx);
 
-        Some(match (table.filtering(cx), problem) {
-            (true, _) => Vacancy::new(t!("library-no-matches")).spoken("library-no-matches"),
-            (false, Some(reason)) => self.lost(
+        Some(match problem {
+            Some(reason) => self.lost(
                 "library-part-lost",
                 t!("library-part-not-loaded"),
                 reason,
                 cx,
             ),
-            (false, None) => {
-                Vacancy::new(i18n::lookup(self.section.vacancy(self.shelf, shape), None))
-                    .spoken("library-vacancy")
-                    .icon(self.section.glyph(shape))
-            }
+            None => Vacancy::new(i18n::lookup(self.section.vacancy(self.shelf, shape), None))
+                .spoken("library-vacancy")
+                .icon(self.section.glyph(shape)),
         })
     }
 
@@ -620,11 +652,31 @@ impl LibraryView {
         cx.notify();
     }
 
-    fn viewport(scroll: &ScrollHandle, window: &Window) -> Viewport {
-        quantize(scroll, window);
+    /// The viewport of a table that opens the page with no header above it. `lead` is the space
+    /// the page leaves above the table.
+    fn viewport(
+        scrollbar: &Entity<Scrollbar>,
+        lead: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Viewport {
+        let scrollbar = scrollbar.read(cx);
+        scrollbar.quantize(window);
+        let scroll = scrollbar.scroll();
         let visible = scroll.bounds().size.height;
 
-        Viewport::measured(scrolled(scroll), visible, window)
+        Viewport::measured(scrolled(scroll) - lead, visible, window).covered(Chrome::bottom(cx))
+    }
+
+    /// The shown section's table, framed like the artist page's when `framed` is true.
+    fn listed(&self, framed: bool, cx: &App) -> AnyElement {
+        match self.section {
+            Section::Songs => page::bleed(table(&self.songs), framed, cx),
+            Section::Albums => page::bleed(table(&self.albums), framed, cx),
+            Section::Playlists => page::bleed(table(&self.playlists), framed, cx),
+            Section::Artists => page::bleed(table(&self.artists), framed, cx),
+        }
+        .into_any_element()
     }
 
     fn header(&self, cx: &Context<Self>) -> AnyElement {
@@ -657,14 +709,15 @@ impl LibraryView {
         if !duration.is_zero() {
             strip = strip.text(runtime(duration));
         }
-        let (title, icon, eyebrow) = match (self.shape(cx), self.shelf.local()) {
-            (Shape::Catalog(_), true) => (t!("nav-songs"), "icons/disc-3.svg", t!("nav-local")),
-            (Shape::Catalog(_), false) => (t!("nav-songs"), "icons/disc-3.svg", t!("nav-library")),
-            (Shape::Saved, _) => (
+        let liked = self.liked_only(cx);
+        let (title, icon, eyebrow) = match (liked, self.shelf.local()) {
+            (true, _) => (
                 t!("library-liked-songs"),
                 "icons/heart-filled.svg",
-                t!("detail-playlist"),
+                t!("kind-playlist"),
             ),
+            (false, true) => (t!("nav-songs"), LibraryTab::Songs.icon(), t!("nav-local")),
+            (false, false) => (t!("nav-songs"), LibraryTab::Songs.icon(), t!("nav-library")),
         };
 
         PageHero::new("library-hero", title)
@@ -688,6 +741,18 @@ impl LibraryView {
                         self.playback.clone(),
                     )),
             )
+            .when(liked, |hero| {
+                let view = cx.entity().downgrade();
+                hero.pin(Some(Pin::liked()))
+                    .drag_start(move |event, window, cx| {
+                        window.prevent_default();
+                        view.update(cx, |this, cx| {
+                            this.context_menu = Some((LibraryMenu::Liked, event.position));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+            })
             .into_any_element()
     }
 
@@ -745,65 +810,45 @@ impl LibraryView {
         if albums.is_empty() {
             return;
         }
-        let library = self.library.clone();
-        let table = self.albums.clone();
-        let count = albums.len();
-        let starred = Confirm::unstarring(&albums[0].id, cx);
-        let apply = move |cx: &mut App| {
-            library.update(cx, |library, cx| {
-                for album in albums {
-                    library.toggle_album(album, cx);
-                }
-            });
-            table.update(cx, |table, cx| {
-                table.delegate_mut().clear_selection();
-                cx.notify();
-            });
-        };
-        match starred {
-            true => apply(cx),
-            false => Confirm::ask(Kind::Albums(count), apply, cx),
-        }
+        self.library.update(cx, |library, cx| {
+            for album in albums {
+                library.toggle_album(album, cx);
+            }
+        });
+        self.albums.update(cx, |table, cx| {
+            table.delegate_mut().clear_selection();
+            cx.notify();
+        });
     }
 
     fn drop_artists(&mut self, cx: &mut Context<Self>) {
-        // Nothing to unfollow where following is not a thing the provider has.
-        if !Sonora::global(cx)
-            .session
-            .read(cx)
-            .capabilities_of(self.shelf)
-            .follow_artists
-        {
-            return;
-        }
         let rows = self.artists.read(cx).delegate().picked();
+        let session = Sonora::global(cx).session.read(cx);
+        // Nothing to unfollow where following is not a thing the provider has.
         let artists: Vec<_> = {
             let state = self.artists.read(cx);
             let source = state.delegate().source();
-            rows.iter().filter_map(|&row| source.at(row, cx)).collect()
+            rows.iter()
+                .filter_map(|&row| source.at(row, cx))
+                .filter(|artist| {
+                    session
+                        .capabilities_of(Shelf::of(&artist.id))
+                        .follow_artists
+                })
+                .collect()
         };
         if artists.is_empty() {
             return;
         }
-        let library = self.library.clone();
-        let table = self.artists.clone();
-        let count = artists.len();
-        let starred = Confirm::unstarring(&artists[0].id, cx);
-        let apply = move |cx: &mut App| {
-            library.update(cx, |library, cx| {
-                for artist in artists {
-                    library.toggle_artist(artist, cx);
-                }
-            });
-            table.update(cx, |table, cx| {
-                table.delegate_mut().clear_selection();
-                cx.notify();
-            });
-        };
-        match starred {
-            true => apply(cx),
-            false => Confirm::ask(Kind::Artists(count), apply, cx),
-        }
+        self.library.update(cx, |library, cx| {
+            for artist in artists {
+                library.toggle_artist(artist, cx);
+            }
+        });
+        self.artists.update(cx, |table, cx| {
+            table.delegate_mut().clear_selection();
+            cx.notify();
+        });
     }
 
     fn drop_playlists(&mut self, cx: &mut Context<Self>) {
@@ -820,25 +865,17 @@ impl LibraryView {
         if ids.is_empty() {
             return;
         }
-        let library = self.library.clone();
-        let table = self.playlists.clone();
-        Confirm::ask(
-            Kind::Playlists(ids.len()),
-            move |cx| {
-                library.update(cx, |library, cx| {
-                    library.remove_playlists_from_library(ids, cx)
-                });
-                table.update(cx, |table, cx| {
-                    table.delegate_mut().clear_selection();
-                    cx.notify();
-                });
-            },
-            cx,
-        );
+        self.library.update(cx, |library, cx| {
+            library.remove_playlists_from_library(ids, cx)
+        });
+        self.playlists.update(cx, |table, cx| {
+            table.delegate_mut().clear_selection();
+            cx.notify();
+        });
     }
 
     fn resize(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let width = cells::content_width(window, Pixels::ZERO, cx);
+        let width = page::bleed_width(window, cx);
         if (width - self.width).abs() < px(0.5) {
             return;
         }
@@ -868,7 +905,7 @@ impl LibraryView {
     fn pending_cards(&self, window: &Window, cx: &App) -> AnyElement {
         let inset = cx.theme().metrics.inset;
         let room = cells::content_width(window, page::reserved(inset), cx);
-        let layout = CardGrid::layout(room);
+        let layout = CardGrid::layout(room, window);
         let gap = deck_gap(window);
         let tile = Card::tile_height(layout.card, window, cx);
         let rows = (window.viewport_size().height / (tile + gap))
@@ -877,7 +914,9 @@ impl LibraryView {
         let circle = self.section == Section::Artists;
 
         Scroller::new("library-cards", &self.card_scrollbar)
-            .bottom_inset(crate::chrome::Chrome::bottom(cx))
+            .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+            .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
+            .px(crate::chrome::Chrome::margin(window, cx))
             .py(inset)
             .child(
                 div()
@@ -886,7 +925,7 @@ impl LibraryView {
                     .px(inset)
                     .gap(gap)
                     .children((0..rows).map(|row| {
-                        CardGrid::new(room).children((0..layout.columns).map(move |column| {
+                        CardGrid::new(layout).children((0..layout.columns).map(move |column| {
                             Card::skeleton(("library-pending", row * layout.columns + column))
                                 .tile(layout.card)
                                 .when(circle, Card::circle)
@@ -901,7 +940,7 @@ impl LibraryView {
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
         let room = cells::content_width(window, page::reserved(inset), cx);
-        let layout = CardGrid::layout(room);
+        let layout = CardGrid::layout(room, window);
         let columns = layout.columns;
         let card = layout.card;
 
@@ -909,22 +948,26 @@ impl LibraryView {
         let gap = deck_gap(window);
         let tile = Card::tile_height(card, window, cx);
         let heading = head_height(window, cx);
-        let depth = (scrolled(&scroll) - inset).max(Pixels::ZERO);
+        let depth =
+            (scrolled(&scroll) - deck_lead(&self.card_rows, inset, window)).max(Pixels::ZERO);
 
-        let repacked = self.card_columns != columns
-            || (self.card_tile - tile).abs() >= px(0.5)
-            || (self.card_heading - heading).abs() >= px(0.5);
-        let anchor = (repacked && self.card_columns != 0 && !self.cards_dirty)
-            .then(|| {
-                let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
-                let (index, offset) = Deck::at(&heights, gap, depth);
-                let share = match heights.get(index) {
-                    Some(height) if *height > Pixels::ZERO => offset / *height,
-                    _ => 0.,
-                };
-                deck_key(&self.card_rows, index).map(|key| (key, share))
-            })
-            .flatten();
+        // Any change in a row's height counts, since a slow resize grows every row above the
+        // top by less than a pixel per frame and the deck would drift by their sum.
+        let repacked =
+            self.card_columns != columns || self.card_tile != tile || self.card_heading != heading;
+        // A deck still at its top stays there, since only a row scrolled into needs holding.
+        let anchor =
+            (repacked && self.card_columns != 0 && !self.cards_dirty && depth > Pixels::ZERO)
+                .then(|| {
+                    let heights = deck_heights(&self.card_rows, self.card_tile, self.card_heading);
+                    let (index, offset) = Deck::at(&heights, gap, depth);
+                    let share = match heights.get(index) {
+                        Some(height) if *height > Pixels::ZERO => offset / *height,
+                        _ => 0.,
+                    };
+                    deck_key(&self.card_rows, index).map(|key| (key, share))
+                })
+                .flatten();
 
         if self.card_columns != columns {
             self.card_columns = columns;
@@ -942,6 +985,7 @@ impl LibraryView {
         }
         self.card_tile = tile;
         self.card_heading = heading;
+        let lead = deck_lead(&self.card_rows, inset, window);
 
         let heights = deck_heights(&self.card_rows, tile, heading);
         if let Some((index, share)) =
@@ -952,16 +996,21 @@ impl LibraryView {
                 .copied()
                 .unwrap_or(Pixels::ZERO);
             let into = heights.get(index).copied().unwrap_or(Pixels::ZERO) * share;
-            scroll.set_offset(point(Pixels::ZERO, -(top + into + inset)));
+            scroll.set_offset(point(Pixels::ZERO, -(top + into + lead)));
         }
 
         let rows = self.card_rows.clone();
         let section = self.section;
         let view = self.me.clone();
+        let tiles = self.album_tiles.clone();
+        let playback = self.playback.clone();
 
         Scroller::new("library-cards", &self.card_scrollbar)
-            .bottom_inset(crate::chrome::Chrome::bottom(cx))
-            .py(inset)
+            .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+            .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
+            .px(crate::chrome::Chrome::margin(window, cx))
+            .pt(lead)
+            .pb(inset)
             .child(
                 Deck::new("library-deck")
                     .rows(heights)
@@ -973,10 +1022,10 @@ impl LibraryView {
                         let Some(view) = view.upgrade() else {
                             return div().into_any_element();
                         };
-                        let view = view.read(cx);
 
                         match row {
                             DeckRow::Heading(display) => {
+                                let view = view.read(cx);
                                 let label = match section {
                                     Section::Songs => {
                                         view.songs.read(cx).delegate().group(*display, cx)
@@ -999,22 +1048,26 @@ impl LibraryView {
                             }
                             DeckRow::Cards(cards) => {
                                 let row = match section {
-                                    Section::Songs => CardGrid::new(room)
+                                    Section::Songs => CardGrid::new(layout)
                                         .children(cards.iter().filter_map(|&(display, row)| {
-                                            view.track_card(display, row, card, cx)
+                                            view.read(cx).track_card(display, row, card, cx)
                                         }))
                                         .into_any_element(),
                                     Section::Albums => {
-                                        view.album_grid(cards, room, cx).into_any_element()
+                                        let looks = view.read(cx).album_looks(cards, card, cx);
+                                        tiles
+                                            .borrow_mut()
+                                            .row(layout, tile, looks, &playback, cx)
+                                            .into_any_element()
                                     }
-                                    Section::Playlists => CardGrid::new(room)
+                                    Section::Playlists => CardGrid::new(layout)
                                         .children(cards.iter().filter_map(|&(display, row)| {
-                                            view.playlist_card(display, row, card, cx)
+                                            view.read(cx).playlist_card(display, row, card, cx)
                                         }))
                                         .into_any_element(),
-                                    Section::Artists => CardGrid::new(room)
+                                    Section::Artists => CardGrid::new(layout)
                                         .children(cards.iter().filter_map(|&(display, row)| {
-                                            view.artist_card(display, row, card, cx)
+                                            view.read(cx).artist_card(display, row, card, cx)
                                         }))
                                         .into_any_element(),
                                 };
@@ -1049,6 +1102,8 @@ impl LibraryView {
         let context = track.clone();
         let view = self.me.clone();
         let total = listing.read(cx).delegate().row_count();
+        let local = listing.read(cx).delegate().source().marks_local(cx)
+            && track.id.as_deref().is_some_and(|id| Shelf::of(id).local());
         let id: ElementId = match &track.id {
             Some(id) => SharedString::from(format!("library-track-{id}")).into(),
             None => ("library-track", display).into(),
@@ -1064,6 +1119,7 @@ impl LibraryView {
                 .weight(FontWeight::SEMIBOLD)
                 .flat()
                 .when(track.explicit, Card::explicit)
+                .map(|card| cards::marked_local(card, local))
                 .bare_meta(artists)
                 .menu(move |event, _, cx| {
                     let Some(view) = view.upgrade() else {
@@ -1089,17 +1145,28 @@ impl LibraryView {
         )
     }
 
-    fn album_grid(&self, cards: &[(usize, usize)], room: Pixels, cx: &App) -> AlbumGrid {
-        let albums = cards.iter().filter_map(|&(display, row)| {
-            self.albums
-                .read(cx)
-                .delegate()
-                .source()
-                .at(row, cx)
-                .map(|album| (display, album))
-        });
+    /// What each album card in a deck row shows, `width` wide. Whether one is playing is read
+    /// here, so the cards themselves never read `Playback`.
+    fn album_looks(&self, cards: &[(usize, usize)], width: Pixels, cx: &App) -> Vec<TileLook> {
+        let delegate = self.albums.read(cx).delegate();
+        let source = delegate.source();
+        let marks = source.marks_local(cx);
+        let count = delegate.row_count();
 
-        AlbumGrid::new("library-album", room, albums, self.playback.clone())
+        cards
+            .iter()
+            .filter_map(|&(display, row)| {
+                let album = source.at(row, cx)?;
+                Some(TileLook {
+                    playing: cards::album_playing(&album, &self.playback, cx),
+                    local: marks && Shelf::of(&album.id).local(),
+                    width,
+                    position: display,
+                    count,
+                    album,
+                })
+            })
+            .collect()
     }
 
     fn playlist_card(
@@ -1111,7 +1178,9 @@ impl LibraryView {
     ) -> Option<AnyElement> {
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
         let total = self.playlists.read(cx).delegate().row_count();
-        let build = match self.shelf.local() {
+        let local = self.playlists.read(cx).delegate().source().marks_local(cx)
+            && Shelf::of(&playlist.id).local();
+        let build = match Shelf::of(&playlist.id).local() {
             true => cards::imported_playlist_card,
             false => cards::playlist_card,
         };
@@ -1119,6 +1188,7 @@ impl LibraryView {
 
         Some(
             build(id, &playlist, &self.playback, cx)
+                .map(|card| cards::marked_local(card, local))
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
@@ -1136,10 +1206,13 @@ impl LibraryView {
     ) -> Option<AnyElement> {
         let artist = self.artists.read(cx).delegate().source().at(row, cx)?;
         let total = self.artists.read(cx).delegate().row_count();
+        let local = self.artists.read(cx).delegate().source().marks_local(cx)
+            && Shelf::of(&artist.id).local();
         let id = SharedString::from(format!("library-artist-{}", artist.id));
 
         Some(
             cards::artist_card(id, &artist, &self.playback, cx)
+                .map(|card| cards::marked_local(card, local))
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)
@@ -1152,16 +1225,20 @@ impl LibraryView {
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.resize(window, cx);
+        self.album_tiles.borrow_mut().sweep();
 
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
         let mode = self.mode();
+        let framed = page::framed(window, cx);
         if mode == Mode::List {
             self.table(self.section).claim(cx);
-            let scroll = self.scrollbar.read(cx).scroll().clone();
-            let viewport = match self.section.listing() {
-                true => page::viewport(&scroll, inset, window),
-                false => Self::viewport(&scroll, window),
+            let bar = &self.scrollbar;
+            let viewport = match (self.section.listing(), framed) {
+                (true, true) => page::past_border(page::viewport(bar, inset, window, cx)),
+                (true, false) => page::viewport(bar, inset, window, cx),
+                (false, true) => page::past_border(Self::viewport(bar, inset, window, cx)),
+                (false, false) => Self::viewport(bar, Pixels::ZERO, window, cx),
             };
             self.table(self.section).set_viewport(viewport, cx);
         }
@@ -1175,11 +1252,13 @@ impl Render for LibraryView {
                     .source()
                     .menu()
                     .for_track(&track, cx),
+                LibraryMenu::Liked => liked_menu(self.slug, self.playback.clone(), cx),
                 LibraryMenu::Background => new_playlist_menu(
                     self.shelf,
                     cx.listener(|this, _, window, cx| {
                         this.create_playlist(window, cx);
                     }),
+                    cx,
                 ),
             };
             Popup::new(position, menu).on_close(cx.listener(|this, _, _, cx| {
@@ -1196,18 +1275,23 @@ impl Render for LibraryView {
                 .into_any_element(),
             (section, Mode::List) if section.listing() => {
                 Scroller::new("library-page", &self.scrollbar)
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(page::below_head(window, cx))
+                    .px(crate::chrome::Chrome::margin(window, cx))
                     .pt(inset)
                     .pb(inset)
                     .child(div().px(inset).child(self.header(cx)))
-                    .child(table(self.tracks()))
+                    .child(self.listed(framed, cx))
                     .when_some(note, |this, note| this.child(note))
                     .into_any_element()
             }
             (_, Mode::List) => Scroller::new("library-page", &self.scrollbar)
-                .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                .top_inset(page::below_head(window, cx))
+                .px(crate::chrome::Chrome::margin(window, cx))
+                .when(framed, |this| this.pt(inset))
                 .pb(inset)
-                .child(self.table(self.section).element())
+                .child(self.listed(framed, cx))
                 .when_some(note, |this, note| this.child(note))
                 .into_any_element(),
             (_, Mode::Grid) if note.is_none() && self.waiting(cx) => self.pending_cards(window, cx),
@@ -1309,19 +1393,8 @@ impl Tooled for LibraryView {
                 .into_any_element()
         });
 
-        let import = (self.section == Section::Playlists && self.shelf.local()).then(|| {
-            Button::new("import-playlist")
-                .icon("icons/file-music.svg")
-                .tooltip("menu-import-playlist")
-                .small()
-                .ghost()
-                .on_click(|_, _, cx| local::import_playlist(cx))
-                .into_any_element()
-        });
-
         let mut tools = Vec::new();
         tools.extend(create);
-        tools.extend(import);
         let switchable = !self.section.listing();
         tools.extend(switchable.then(|| {
             tools::views(&self.popovers, self.mode(), move |mode, cx| {
@@ -1429,7 +1502,23 @@ fn head(display: usize, label: SharedString, cx: &App) -> AnyElement {
 fn head_height(window: &Window, cx: &App) -> Pixels {
     let title = px((cx.theme().text(Text::Title) / px(1.) * LEADING).round());
 
-    snapped(window.rem_size() * 0.5 + title, window)
+    snapped(head_lead(window) + title, window)
+}
+
+/// The room a letter heading keeps above its title, which `head` pads with `pt_2`.
+fn head_lead(window: &Window) -> Pixels {
+    snapped(window.rem_size() * 0.5, window)
+}
+
+/// The room above the first row of a deck. A letter heading brings room of its own above its
+/// title, so a deck that opens on one starts that much higher and the title lines up with the
+/// cards' side inset. Pass the rows the deck draws this frame, or it stays shifted until the
+/// next redraw.
+fn deck_lead(rows: &[DeckRow], inset: Pixels, window: &Window) -> Pixels {
+    match rows.first() {
+        Some(DeckRow::Heading(_)) => (inset - head_lead(window)).max(Pixels::ZERO),
+        _ => inset,
+    }
 }
 
 fn deck_gap(window: &Window) -> Pixels {

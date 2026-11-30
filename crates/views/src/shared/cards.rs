@@ -1,9 +1,11 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, ElementId, Entity, FontWeight, SharedString, div};
 use i18n::t;
-use music::{Album, ArtistRef, Genre, GenreItem, Playlist, ReleaseType, SavedArtist, Track};
+use music::{
+    Album, ArtistRef, Genre, GenreItem, Playlist, ReleaseDate, ReleaseType, SavedArtist, Track,
+};
 use router::{Destination, navigate};
-use state::{Origin, Playback};
+use state::{Origin, Playback, Sonora};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pinnable, Text, Theme};
 
 use crate::shared::cells;
@@ -22,12 +24,31 @@ pub(crate) fn album_card(
     playback: &Entity<Playback>,
     cx: &App,
 ) -> Card {
+    let playing = album_playing(album, playback, cx);
+
+    told_album_card(id, album, playing, playback, cx)
+}
+
+/// Whether `album` is the one playing, as its card shows it.
+pub(crate) fn album_playing(album: &Album, playback: &Entity<Playback>, cx: &App) -> bool {
+    playback.read(cx).engaged(&album_origin(album), cx)
+}
+
+/// The card `album_card` builds, told whether the album is playing rather than reading
+/// `playback`. A card drawn as a view of its own uses it, so playback changes do not redraw it.
+pub(crate) fn told_album_card(
+    id: impl Into<ElementId>,
+    album: &Album,
+    playing: bool,
+    playback: &Entity<Playback>,
+    cx: &App,
+) -> Card {
     let cover = album.cover_large.clone().or_else(|| album.cover.clone());
-    let origin = Origin::album(album.id.clone()).named(album.name.clone());
-    let playing = playback.read(cx).playing_from(&origin, cx) == Some(true);
+    let origin = album_origin(album);
     let pin = album.pin();
     let opened = SharedString::from(album.id.clone());
     let toggled = playback.clone();
+    let warmed = playback.clone();
 
     Card::new(id, SharedString::from(album.name.clone()))
         .aria_description(spoken_caption([
@@ -39,9 +60,13 @@ pub(crate) fn album_card(
         .underline()
         .hint()
         .bare_meta(album_meta(album, When::Year(album.year), cx.theme()))
-        .play(playing, move |_, _, cx| {
-            toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+        .play(playing, {
+            let origin = origin.clone();
+            move |_, _, cx| {
+                toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+            }
         })
+        .warm(move |_, cx| warmed.update(cx, |playback, cx| playback.warm_origin(&origin, cx)))
         .press(move |_, _, cx| navigate(Destination::Album(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Album(album.clone()),
@@ -57,26 +82,47 @@ pub(crate) fn playlist_card(
     cx: &App,
 ) -> Card {
     let origin = Origin::playlist(playlist.id.clone()).named(playlist.name.clone());
-    let playing = playback.read(cx).playing_from(&origin, cx) == Some(true);
+    let playing = playback.read(cx).engaged(&origin, cx);
     let pin = playlist.pin();
     let opened = SharedString::from(playlist.id.clone());
     let toggled = playback.clone();
+    let warmed = playback.clone();
 
     Card::new(id, SharedString::from(playlist.name.clone()))
         .aria_description(SharedString::from(playlist.owner.clone()))
-        .cover(playlist.cover.clone())
+        .cover(
+            playlist
+                .cover
+                .clone()
+                .or_else(|| library_cover(&playlist.id, cx)),
+        )
         .weight(FontWeight::SEMIBOLD)
         .underline()
         .meta(SharedString::from(playlist.owner.clone()))
-        .play(playing, move |_, _, cx| {
-            toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+        .play(playing, {
+            let origin = origin.clone();
+            move |_, _, cx| {
+                toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+            }
         })
+        .warm(move |_, cx| warmed.update(cx, |playback, cx| playback.warm_origin(&origin, cx)))
         .press(move |_, _, cx| navigate(Destination::Playlist(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Playlist(playlist.clone()),
             playback.clone(),
         ))
         .when_some(pin, Pinnable::pin)
+}
+
+/// The cover the library has for one of the listener's playlists, such as the mosaic it painted
+/// for one with no picture of its own, which a shelf on Home lists without any.
+fn library_cover(id: &str, cx: &App) -> Option<String> {
+    Sonora::global(cx)
+        .library
+        .read(cx)
+        .playlist(id)?
+        .cover
+        .clone()
 }
 
 /// The card of a track with nothing wired to play it: name, cover, explicit mark, pin and the
@@ -106,7 +152,7 @@ pub(crate) fn track_card(
         .tint(tint)
         .hint()
         .when(track.explicit, Card::explicit)
-        .when_some(mark, Card::mark)
+        .when_some(mark, Card::service)
         .menu(CardMenu::opener(
             Item::Track(track.clone()),
             playback.clone(),
@@ -216,7 +262,7 @@ impl ReleaseFilter {
     pub(crate) fn label(self) -> SharedString {
         match self {
             Self::All => t!("artist-filter-all"),
-            Self::Albums => t!("artist-filter-albums"),
+            Self::Albums => t!("nav-albums"),
             Self::Singles => t!("artist-filter-singles"),
             Self::Eps => t!("artist-filter-eps"),
         }
@@ -360,21 +406,18 @@ pub(crate) fn album_meta(album: &Album, when: When, theme: &Theme) -> AnyElement
 }
 
 /// What a release line names before its artists: the year, or the whole day it came out.
-pub(crate) enum When<'a> {
+pub(crate) enum When {
     Year(i32),
-    /// A `YYYY-MM-DD` release date, shown as a full date.
-    Day(&'a str),
+    /// The day a release came out, shown whole when the provider knows more than its year.
+    Day(Option<ReleaseDate>),
 }
 
 /// How a release line names `when`: the whole day, the year of a partial date, or else the
 /// release kind. `None` when there is nothing to say.
 pub(crate) fn when_label(when: When, kind: Option<ReleaseType>) -> Option<SharedString> {
     match when {
-        When::Day(date) if date.len() >= 10 => Some(release_date_label(date)),
-        When::Day(date) if !date.is_empty() => Some(SharedString::from(
-            date.split('-').next().unwrap_or(date).to_owned(),
-        )),
-        When::Day(_) | When::Year(0) => kind.map(|kind| i18n::lookup(release_key(kind), None)),
+        When::Day(Some(date)) => Some(release_date_label(date)),
+        When::Day(None) | When::Year(0) => kind.map(|kind| i18n::lookup(release_key(kind), None)),
         When::Year(year) => Some(SharedString::from(year.to_string())),
     }
 }
@@ -390,7 +433,7 @@ pub(crate) fn released(
     let small = theme.text(Text::Small);
     let muted = theme.muted_foreground;
     // a whole date is too long to share a line, so it sits above the artists
-    let stacked = matches!(when, When::Day(date) if !date.is_empty());
+    let stacked = matches!(when, When::Day(Some(date)) if date.parts().1.is_some());
     let year = when_label(when, kind);
     let fallback = fallback.into();
     let credited: Vec<ArtistRef> = artists
@@ -419,6 +462,11 @@ pub(crate) fn released(
             })
             .child(artists),
     }
+}
+
+/// The origin playing an album starts from.
+fn album_origin(album: &Album) -> Origin {
+    Origin::album(album.id.clone()).named(album.name.clone())
 }
 
 /// What a release's caption leads with: its year, or its kind when the year is unknown.
@@ -450,6 +498,14 @@ fn track_caption(kind: Option<SharedString>, track: &Track) -> SharedString {
     )
 }
 
+/// Badges `card` as a local file when `local`, for a page that mixes both shelves.
+pub(crate) fn marked_local(card: Card, local: bool) -> Card {
+    match local {
+        true => card.mark(crate::shared::blend::LOCAL_MARK, t!("song-local")),
+        false => card,
+    }
+}
+
 pub(crate) fn imported_playlist_card(
     id: impl Into<ElementId>,
     playlist: &Playlist,
@@ -470,10 +526,11 @@ pub(crate) fn artist_card(
     cx: &App,
 ) -> Card {
     let origin = Origin::artist(artist.id.clone()).named(artist.name.clone());
-    let playing = playback.read(cx).playing_from(&origin, cx) == Some(true);
+    let playing = playback.read(cx).engaged(&origin, cx);
     let pin = artist.pin();
     let opened = SharedString::from(artist.id.clone());
     let toggled = playback.clone();
+    let warmed = playback.clone();
 
     Card::new(id, SharedString::from(artist.name.clone()))
         .cover(artist.cover.clone())
@@ -482,9 +539,13 @@ pub(crate) fn artist_card(
         .weight(FontWeight::SEMIBOLD)
         .underline()
         .meta(i18n::lookup("artist-eyebrow", None))
-        .play(playing, move |_, _, cx| {
-            toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+        .play(playing, {
+            let origin = origin.clone();
+            move |_, _, cx| {
+                toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
+            }
         })
+        .warm(move |_, cx| warmed.update(cx, |playback, cx| playback.warm_origin(&origin, cx)))
         .press(move |_, _, cx| navigate(Destination::Artist(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Artist(artist.clone()),

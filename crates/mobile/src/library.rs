@@ -399,7 +399,7 @@ pub async fn album(core: Arc<Core>, id: &str) -> Result<AlbumDetail> {
     let mut album = core::album(&detail.album);
     album.artwork = detail
         .cover_max
-        .or(detail.album.cover_large.clone())
+        .or_else(|| detail.album.cover_large.clone())
         .or(album.artwork);
     Ok(AlbumDetail {
         album,

@@ -12,7 +12,24 @@ crates/
   sonora/     binary: main, window, actions, asset registry, HTTP client shim, tray, dock
   views/      screens, shells (Workspace, FullscreenView) and app chrome
   state/      GPUI entities holding app state, and all async orchestration
-  music/      provider traits and models in the root, one submodule per provider (no GPUI)
+  logic/      what the app decides about listening: play order, station rules, lyrics lookup (no GPUI)
+  music/      provider traits and models, kept tracks and the helpers every provider shares
+              (no GPUI)
+  sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
+              paced output queue, output devices (no models, no GPUI)
+  engine/     the one playback engine every provider plays through, Spotify included
+  spotify/ youtube/ soundcloud/ apple/ tidal/ deezer/ subsonic/ jellyfin/ plex/ local/
+              one crate per provider; `youtube::video` is plain youtube.com videos as a second
+              provider over the same session
+  spotifyapis/
+              Spotify's own protocol: OAuth, access point, spclient, dealer websocket and protobufs
+  soloist/    Spotify's headless player: its download, pairing and the engine that drives it
+  scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm
+  lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
+  lyric-sources/
+              the standalone lyrics sources: LRCLIB, Musixmatch, NetEase, Kugou and lrc.red
+  artwork/    public cover lookup and upload for a track whose own art cannot be shared
+  probe/      ignored live tests against real accounts, and the lyrics probing examples
   storage/    the state.sqlite and cache.sqlite paths, schema and connection setup
   ui/         design system: theme, metrics, layout ladder and reusable elements
   router/     Destination enum, navigation history, Link trait
@@ -20,31 +37,52 @@ crates/
   i18n/       Fluent localization: the `t!` macro, locale selection, embedded .ftl
   icons/      the icon packs: registry, active pack, path resolution, AssetSource
   embed/      build-script helper that walks a folder and writes include_bytes! literals
+  cli/        the `sonora` command line, its socket protocol and the `sonora mcp` server
   webview/    a native browser window over a throwaway session, for cookie sign-ins and PO tokens
   widevine/   the Widevine CDM host, pssh and CENC fMP4 parsing, for any DRM'd provider
   video/      the OpenH264 store, fetched from Cisco on request, and a looping H.264 clip player
+  mobile/     the iOS core: providers, playback and storage behind a UniFFI surface (no GPUI)
 ```
 
 Dependency direction is strict. Do not create a back edge:
 
 ```
-sonora → views → state → music
-         state, music → storage
+sonora → views → state → logic → lyrics → music → sound
+         sonora → providers → engine → music, sound
+         sonora → lyric-sources → lyrics
+         providers, state, views → lyrics
+         state → artwork → music
+         spotify → soloist → music
+         spotify → spotifyapis
+         state, views → soloist, scrobble → music
+         state, local → storage
          state → webview
          music → widevine, video
+         mobile → music, providers
          all ui-side crates → ui, router, input → ui → gpui
          every ui-side crate → i18n, icons → gpui
 ```
 
-- `state` and `views` see only the traits and models in the root of `music`, never a provider
-  module. Only `sonora/src/main.rs` names a concrete provider.
+- `state` and `views` see only the traits and models of `music`, never a provider crate, so a
+  change to a provider rebuilds that provider and `sonora` alone. Only `sonora/src/main.rs` names
+  a concrete provider. Soloist, scrobbling, lyrics and cover lookup are not providers, so `state`
+  and `views` reach them as the `soloist`, `scrobble`, `lyrics` and `artwork` crates.
+- A provider never depends on another provider. What two of them share goes into `music`, into
+  `lyrics` when it reads or ranks lyrics, or into `sound` when it touches the sound path.
 - `music` never depends on `gpui`. `ui` never knows about `music`, `state` or playback. Widgets
   that need app state live in `views/src/chrome/`.
-- `music::engine` is the one playback engine and `music::stream` the one progressive download. A
+- `logic` never depends on `gpui` or a UI crate either. The Android app
+  links it next to `music`, so a rule both apps follow goes there and `state` wraps it in an
+  entity that redraws, saves and posts toasts.
+- `engine` is the one playback engine and `sound::stream` the one progressive download. A
   provider implements `engine::Fetch` and `stream::Body` rather than writing its own. The engine
   applies loudness normalisation, so a provider only reports a track's level through
-  `Fetch::loudness`. Spotify is the one exception, because librespot decodes and normalises
-  inside its own player.
+  `Fetch::loudness`. Soloist is the one exception, because Spotify's own player decodes and
+  normalises in its own process.
+- `sound` and `engine` are built at `opt-level = 3` in debug builds, every other crate at the
+  default. Generic code compiles in the crate that names its types, so a provider hands the
+  engine a `sound::decode::Decoded` over a `decode::Media`, never a decoder type of its own, and
+  anything that touches every sample lives in `sound` behind a non-generic function.
 - `music::drm` is the only way `state` and `views` reach protected playback. The CDM is never
   shipped in any artefact or package.
 - `video` is a leaf that knows nothing about music or gpui. `openh264` is built with `libloading`
@@ -57,8 +95,9 @@ sonora → views → state → music
   page and `/stream.wav`, `clock.rs` keeps listeners in sync, `wire.rs` is the protocol and
   `PROTOCOL` is bumped whenever a message changes shape.
 - Several providers are signed in at once. `state::Shelf` names one of them, ids carry their
-  provider through `music::tagged`, and a library route is `Destination::Library(slug, tab)`. Do
-  not add a `local_*` twin of anything: branch on `Shelf` or `Shape`.
+  provider through `music::tag` and `music::tagged`, and a library route is
+  `Destination::Library(slug, tab)`. Do not add a `local_*` twin of anything: branch on `Shelf` or
+  `Shape`.
 
 ## Rules
 
@@ -69,8 +108,8 @@ sonora → views → state → music
 - **Never push without the user's explicit confirmation.** Committing does not imply permission to
   run `git push`; ask immediately before every push.
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
-  `rspotify`. Spotify data comes from librespot's `spclient`, and auth uses Spotify's own client id
-  in `auth.rs`.
+  `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own
+  client id in `crates/spotify/src/auth.rs`.
 - **Never hardcode a color, radius or size.** Read them from `cx.theme()` and `theme.metrics`. A
   literal `px(…)` is allowed only for a local, non-scaling detail declared as a module `const`. A
   new color token goes into `Theme`, every `Theme::*()` constructor, `ThemeOverrides` and
@@ -78,22 +117,14 @@ sonora → views → state → music
 - **Never write a bare breakpoint.** Use the `ui::Room` ladder, and classify width with
   `Chrome::room` or `Chrome::content`, never the raw viewport. A view whose layout depends on
   width observes `Chrome::entity(cx)`.
-- **Every user-facing string comes from Fluent.** Add the key to `assets/i18n/en-US/main.ftl`. Other
-  locales may lag. Never call `t!` in a constructor: store the key and resolve it in `render`.
-  Counts use Fluent selectors. Log messages and `.context(…)` stay in English.
+- **Every user-facing string comes from Fluent.** Add the key to the matching `.ftl` file under `assets/i18n/en-US/`. Other locales may lag. Never call `t!` in a constructor: store the key and resolve it in `render`. Counts use Fluent selectors. Log messages and `.context(…)` stay in English.
 - **Every interactive element is announced by screen readers.** A node reaches the
   accessibility tree only with both `.id()` and `.role()`; pair every role with an
   `aria_label` resolved from Fluent in `render` (icon-only buttons take their name from the
   tooltip). Keep ids stable across frames and unique within a list: wrap rows in
   `div().id(("kind", stable_id))` with `aria_position_in_set`/`aria_size_of_set`, never a bare
   row index. Extend `crates/ui/tests/a11y_tree.rs` with every new primitive.
-- **Every interactive element is announced by screen readers.** A node reaches the
-  accessibility tree only with both `.id()` and `.role()`; pair every role with an
-  `aria_label` resolved from Fluent in `render` (icon-only buttons take their name from the
-  tooltip). Keep ids stable across frames and unique within a list: wrap rows in
-  `div().id(("kind", stable_id))` with `aria_position_in_set`/`aria_size_of_set`, never a bare
-  row index. Extend `crates/ui/tests/a11y_tree.rs` with every new primitive.
-- **Network work runs on tokio.** Anything touching `MusicApi`, librespot or sockets goes inside
+- **Network work runs on tokio.** Anything touching `MusicApi`, `spotifyapis` or sockets goes inside
   `Io::global(cx).spawn`, awaited from `cx.spawn` and applied in `this.update` ending with
   `cx.notify()`. Store the returned `Task` in a field and never detach a data load. Network-backed
   features belong in a `state` entity, not a view. An entity that caches provider data clears on
@@ -103,11 +134,10 @@ sonora → views → state → music
   into `assets/fonts/`. Call sites spell `"icons/<name>.svg"` and resolve it with `icons::path` at
   render.
 - **Generated files are regenerated, never edited.** App icons come from
-  `scripts/generate-icons.py`, `THIRD-PARTY.md` from `scripts/generate-notices.py`, the README
+  `scripts/generate-icons.py`, `docs/THIRD-PARTY.md` from `scripts/generate-notices.py`, the README
   translation table from `scripts/i18n-coverage.py`.
 - **Do not add tests unless asked.** Offering is fine. Existing tests are `#[cfg(test)] mod tests`
   at the bottom of the file they cover. Accessibility regression tests in
-  `crates/ui/tests/a11y_tree.rs` are the exception: extend them with every new primitive. Accessibility regression tests in
   `crates/ui/tests/a11y_tree.rs` are the exception: extend them with every new primitive.
 
 ## Building and checks
@@ -115,6 +145,7 @@ sonora → views → state → music
 ```sh
 nix develop                    # or direnv allow
 cargo run --locked --package sonora
+RUSTC_WRAPPER= dx serve --hot-patch --package sonora --features hot-reload   # hot reload
 cargo fmt
 cargo check --workspace
 cargo test --workspace
@@ -122,10 +153,14 @@ cargo clippy --workspace --all-targets
 ```
 
 The devShell has no `cargo` or `cargo-clippy`; those come from the system profile. The flake's
-default package is the released binary, so `nix build` never sees the working tree, while
-`nix build .#sonora-src` compiles it.
+default package compiles the working tree. CI caches the `stable` branch, the `nightly` branch and
+main on sonora.cachix.org.
 `.cargo/config.toml` links with mold on `x86_64-unknown-linux-gnu`, so mold must be on PATH, or
 build with `RUSTFLAGS=""`. `crates/widevine` compiles C++, so a C++ compiler is needed too.
+`dx serve --hot-patch` patches a running debug build in about a second on every save. The first
+build is a full one into its own `desktop-dev` profile. `RUSTC_WRAPPER=` keeps sccache out, since a
+sccache server of another version fails the build. A changed struct layout, a dependency, gpui or
+`Cargo.toml` needs a restart, `r` in the dx console.
 
 Clippy is clean, `--all-targets` included, and stays that way. Boxed callback fields get a
 module-local `type` alias rather than a `type_complexity` warning. The one `#[allow]` is
@@ -178,7 +213,8 @@ One heading, one list and, for a visual change, screenshots. Nothing else:
 - add album and playlist queue actions
 ```
 
-Bullets are lowercase, imperative, one line each, and describe behaviour rather than files. Never sign off or attribute the assistant.
+Bullets are lowercase, imperative, one line each, and describe behaviour rather than files. Never
+sign off or attribute the assistant.
 
 A pull request that noticeably changes what the user sees gets screenshots of the result. That
 means a new screen or element, a reworked layout, a theme change, or anything else a reviewer

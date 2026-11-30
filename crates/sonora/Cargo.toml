@@ -9,7 +9,10 @@ description = "A native music streaming client, built with Rust and GPUI"
 [features]
 # the gpui frame overlay and repaint wash, off in normal builds
 profiler = ["gpui/profiler"]
-bundled-sqlite = ["state/bundled-sqlite"]
+# patch running debug builds from `dx serve --hot-patch`, see .github/CONTRIBUTING.md
+hot-reload = ["gpui/hot-reload"]
+# compile the Metal shaders at launch, so a build needs no Xcode, as the Nix package on macOS does
+runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +26,17 @@ gpui_platform.workspace = true
 i18n.workspace = true
 icons.workspace = true
 music = { workspace = true, features = ["widevine"] }
+apple.workspace = true
+deezer.workspace = true
+jellyfin.workspace = true
+local.workspace = true
+lyric-sources.workspace = true
+plex.workspace = true
+soundcloud.workspace = true
+spotify.workspace = true
+subsonic.workspace = true
+tidal.workspace = true
+youtube.workspace = true
 state.workspace = true
 storage.workspace = true
 input.workspace = true
@@ -33,6 +47,7 @@ webview.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 interprocess.workspace = true
 image.workspace = true
@@ -52,29 +67,33 @@ block2.workspace = true
 libc.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
-  "block2",
-  "NSEvent",
-  "NSImage",
-  "NSImageRep",
-  "NSToolbar",
-  "NSView",
-  "NSWindow",
+    "block2",
+    "NSEvent",
+    "NSImage",
+    "NSImageRep",
+    "NSToolbar",
+    "NSView",
+    "NSWindow",
 ] }
-objc2-foundation = { workspace = true, features = ["NSData", "NSGeometry", "NSString"] }
+objc2-foundation = { workspace = true, features = [
+    "NSBundle",
+    "NSData",
+    "NSGeometry",
+    "NSString",
+] }
 raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle.workspace = true
 resvg.workspace = true
-state = { workspace = true, features = ["bundled-sqlite"] }
 widestring.workspace = true
 windows.workspace = true
 windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Security_Authorization",
-  "Win32_System_Console",
-  "Win32_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Threading",
 ] }
 
 [build-dependencies]
@@ -88,7 +107,7 @@ maintainer = "Sonora contributors"
 copyright = "Sonora contributors"
 license-file = ["../../COPYING", "0"]
 extended-description = """\
-Sonora streams Spotify and YouTube Music and plays your local files from one native desktop \
+Sonora streams Spotify, YouTube Music, SoundCloud and more and plays your local files from one native desktop \
 app built with Rust and GPUI, with lyrics, artist pages, playlists and system media controls."""
 section = "sound"
 priority = "optional"
@@ -108,9 +127,12 @@ assets = [
     ["../../assets/linux/icons/hicolor/256x256/apps/sonora.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["../../assets/linux/icons/hicolor/512x512/apps/sonora.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
     ["../../assets/linux/sonora.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
-    ["../../THIRD-PARTY.md", "usr/share/doc/sonora/", "644"],
+    ["../../docs/THIRD-PARTY.md", "usr/share/doc/sonora/", "644"],
     ["../../assets/fonts/LICENSE.txt", "usr/share/doc/sonora/LICENSE.Inter", "644"],
     # Staged by scripts/build-deb.sh, since a glob flattens the directories it matches.
     ["../../target/deb/io.github.nolight132.sonora.metainfo.xml", "usr/share/metainfo/", "644"],
     ["../../target/deb/icons/*", "usr/share/doc/sonora/icons/", "644"],
 ]
+
+[lints]
+workspace = true

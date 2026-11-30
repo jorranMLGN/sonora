@@ -507,12 +507,14 @@ impl Deck {
             PlaybackEvent::Unavailable { .. }
             | PlaybackEvent::Throttled { .. }
             | PlaybackEvent::Refused
-            | PlaybackEvent::Gated => {
+            | PlaybackEvent::Gated
+            | PlaybackEvent::Blocked => {
                 // Each reason says something different about what went wrong, so name it.
                 let why = match event {
                     PlaybackEvent::Refused => "the provider refused the audio key",
                     PlaybackEvent::Throttled { .. } => "the provider is throttling playback",
                     PlaybackEvent::Gated => "the provider gates it behind a check",
+                    PlaybackEvent::Blocked => "the provider refuses requests from this network",
                     _ => "the provider has no playable file for it",
                 };
                 if let Some(item) = self.queue.current().cloned() {
@@ -527,7 +529,8 @@ impl Deck {
                 self.save_position();
                 self.publish();
             }
-            PlaybackEvent::Downloaded { .. } => {}
+            // The phone plays no queue another app of the service steers, so it never steps back.
+            PlaybackEvent::Downloaded { .. } | PlaybackEvent::SteppedBack { .. } => {}
         }
     }
 

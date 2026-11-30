@@ -1,60 +1,114 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context};
 use i18n::t;
-use state::FullscreenControlsAutohide;
-use state::SpectrumPlace;
-use ui::Switch;
+use state::{FullscreenControlsAutohide, SideTab, SpectrumPlace};
+use ui::{MenuItem, Picker, Switch};
 
-use super::rows::segmented;
-use super::{Group, Row, SettingsView, Slot};
+use super::rows::{chip, chips};
+use super::{Group, SettingsView, Slot};
+
+/// The views of the fullscreen player the visualizer can be drawn in, with the id each one's
+/// menu item goes by and the key of its name. `None` is the cover alone.
+const SCREENS: [(Option<SideTab>, &str, &str); 3] = [
+    (None, "visualizer-screen-cover", "fullscreen-artwork"),
+    (
+        Some(SideTab::Lyrics),
+        "visualizer-screen-lyrics",
+        "lyrics-title",
+    ),
+    (
+        Some(SideTab::Queue),
+        "visualizer-screen-queue",
+        "queue-title",
+    ),
+];
+const AUTOHIDE: &str = "fullscreen-controls-autohide";
 
 impl SettingsView {
+    /// The Now playing page, which stands beside its preview where the column has room: what
+    /// fills the view and how the spectrum draws, then how the controls and the window behave.
+    /// The preview shows every choice, so none needs a picture of its own.
     pub(super) fn now_playing_groups(&self, cx: &App) -> Vec<Group> {
         vec![
-            Group::new("settings-group-background", "icons/blend.svg")
-                .rows([Slot::Ambient, Slot::AmbientMotion]),
+            Group::untitled().rows([Slot::Ambient]),
             self.video_group(cx),
             self.spectrum_group(SpectrumPlace::App, cx),
             self.spectrum_group(SpectrumPlace::Mini, cx),
-            Group::new("settings-group-controls", "icons/sliders-horizontal.svg")
-                .rows([Slot::FullscreenControlsAutohide, Slot::OsFullscreen]),
+            Group::untitled().rows([Slot::FullscreenControlsAutohide, Slot::OsFullscreen]),
         ]
     }
 
-    /// The fullscreen background sampled from the cover. It carries the cover's hues itself,
-    /// so fullscreen tints from the artwork with the adaptive theme off as well.
+    /// The fullscreen background sampled from the cover and its drift, as two chips. It carries
+    /// the cover's hues itself, so fullscreen tints from the artwork with the adaptive theme off
+    /// as well. The drift needs the field, so its chip is held while the field is off.
     pub(super) fn ambient_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).ambient();
+        let settings = self.settings.read(cx);
+        let ambient = settings.ambient();
+        let motion = settings.ambient_motion();
+
+        let field = chip(
+            "ambient",
+            "icons/palette.svg",
+            t!("settings-ambient-short"),
+            t!("settings-ambient"),
+            ambient,
+            cx,
+        )
+        .tooltip("settings-ambient-detail")
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.settings
+                .update(cx, |settings, cx| settings.set_ambient(!ambient, cx));
+        }));
+        let drift = chip(
+            "ambient-motion",
+            "icons/loader-circle.svg",
+            t!("settings-ambient-motion-short"),
+            t!("settings-ambient-motion"),
+            motion && ambient,
+            cx,
+        )
+        .disabled(!ambient)
+        .tooltip("settings-ambient-motion-detail")
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.settings
+                .update(cx, |settings, cx| settings.set_ambient_motion(!motion, cx));
+        }));
 
         self.row(
-            t!("settings-ambient"),
-            Switch::new("ambient", on)
-                .name(t!("settings-ambient"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_ambient(!on, cx));
-                }))
-                .into_any_element(),
+            t!("settings-group-background"),
+            chips([field, drift]).into_any_element(),
         )
     }
 
-    pub(super) fn ambient_motion_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).ambient_motion();
-        let disabled = !self.settings.read(cx).ambient();
-
-        Row::new(
-            t!("settings-ambient-motion"),
-            Switch::new("ambient-motion", on)
-                .name(t!("settings-ambient-motion"))
-                .disabled(disabled)
+    /// Which views of the fullscreen player draw the visualizer. The menu stays open so several
+    /// can be flipped in a row.
+    pub(super) fn visualizer_screens_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let screens = self.settings.read(cx).visualizer_screens();
+        let picker = Picker::new(
+            "visualizer-screens",
+            &self.popovers,
+            t!("settings-visualizer-screens-pick"),
+        )
+        .width(Picker::NARROW)
+        .sticky()
+        .items(SCREENS.map(|(panel, id, name)| {
+            let shown = screens.contains(panel);
+            MenuItem::new(id, i18n::lookup(name, None))
+                .selected(shown)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_ambient_motion(!on, cx));
+                    this.settings.update(cx, |settings, cx| {
+                        settings.set_visualizer_screen(panel, !shown, cx);
+                    });
+                    cx.notify();
                 }))
+        }));
+
+        self.row(
+            t!("settings-visualizer-screens"),
+            picker
+                .name(t!("settings-visualizer-screens"))
                 .into_any_element(),
         )
-        .disabled(disabled)
-        .into_any_element()
     }
 
     pub(super) fn visualizer_absolute_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -72,21 +126,24 @@ impl SettingsView {
         )
     }
 
+    /// When the fullscreen controls step aside, as a picker, which keeps the row narrow enough to
+    /// stand beside the preview.
     pub(super) fn fullscreen_controls_autohide_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let chosen = self.settings.read(cx).fullscreen_controls_autohide();
 
-        let picker = segmented(
-            "fullscreen-controls-autohide",
-            FullscreenControlsAutohide::ALL.map(|fca| (fca, i18n::lookup(fca.key(), None))),
-            chosen,
-            cx.listener(|this, fca: &FullscreenControlsAutohide, _, cx| {
-                let fca = *fca;
-                this.settings.update(cx, |settings, cx| {
-                    settings.set_fullscreen_controls_autohide(fca, cx)
-                });
-                cx.notify();
-            }),
-        );
+        let picker = Picker::new(AUTOHIDE, &self.popovers, i18n::lookup(chosen.key(), None))
+            .width(Picker::NARROW)
+            .items(FullscreenControlsAutohide::ALL.map(|choice| {
+                MenuItem::new(choice.id(), i18n::lookup(choice.key(), None))
+                    .selected(choice == chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.update(cx, |settings, cx| {
+                            settings.set_fullscreen_controls_autohide(choice, cx)
+                        });
+                        this.popovers.close();
+                        cx.notify();
+                    }))
+            }));
 
         self.row(
             t!("settings-fullscreen-controls-autohide"),
